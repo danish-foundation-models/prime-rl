@@ -91,7 +91,8 @@ class TrainSource:
     def image_identity(self, env_name: str, task) -> tuple[str, str] | None:
         config = getattr(self.env_by_name[env_name].config, "env", None)
         runtime = getattr(getattr(config, "agent", None), "runtime", None)
-        image = getattr(task.data, "image", None) or getattr(runtime, "image", None)
+        task_data = getattr(task, "data", task)
+        image = getattr(task_data, "image", None) or getattr(runtime, "image", None)
         if not image:
             return None
         return str(getattr(runtime, "image_recipe_db", None) or ""), str(image)

@@ -9,7 +9,7 @@ is what guarantees nothing stale ships."""
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable
 
 import verifiers.v1 as vf
@@ -23,9 +23,50 @@ from prime_rl.orchestrator.trajectories import trace_to_samples
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation, Progress, TrainBatch
 from prime_rl.orchestrator.utils import episode_env_name, episode_group_id, min_fresh_version, train_work
 from prime_rl.transports.batch import TrainingSample
-from prime_rl.utils.logger import get_logger
+from prime_rl.utils.logger import format_time, get_logger
 
 MAX_CONSECUTIVE_ZERO_OUTPUT_BATCH_EQUIVALENTS = 10
+
+
+def check_step_stall(
+    *,
+    last_step_progress_at: float | None,
+    steps_completed_in_run: int,
+    next_step: int,
+    max_step_stall_seconds: float | None,
+    max_first_step_stall_seconds: float | None = None,
+    now: float | None = None,
+) -> float | None:
+    """Return seconds left to ship a step, or raise if the configured budget is exhausted."""
+    import time
+
+    limit = (
+        max_first_step_stall_seconds
+        if steps_completed_in_run == 0 and max_first_step_stall_seconds is not None
+        else max_step_stall_seconds
+    )
+    if limit is None or last_step_progress_at is None:
+        return None
+    elapsed = (time.perf_counter() if now is None else now) - last_step_progress_at
+    if elapsed >= limit:
+        msg = (
+            f"Step-stall watchdog tripped: no training step completed in {format_time(elapsed)} "
+            f"(limit={format_time(limit)}, next_step={next_step}, "
+            f"steps_completed_in_run={steps_completed_in_run})"
+        )
+        get_logger().error(msg)
+        raise RuntimeError(msg)
+    return limit - elapsed
+
+
+def _episode_infra_error_type(episode: vf.Episode, infra_error_types: frozenset[str]) -> str | None:
+    """Return the matching infrastructure error type if this episode failed due to infra."""
+    for trace in episode.traces:
+        if trace.has_error and trace.last_error is not None and trace.last_error.type in infra_error_types:
+            return trace.last_error.type
+    if not episode.ok and episode.last_error is not None and episode.last_error.type in infra_error_types:
+        return episode.last_error.type
+    return None
 
 
 def payload_tokens(samples: list[TrainingSample], trace: vf.Trace | None = None) -> int:
@@ -86,6 +127,7 @@ class TrainSink:
         self.token_batch_size = token_batch_size
         self.on_result = on_result
         self.on_group_retired: Callable[[str], None] | None = None
+        self.on_infra_outcome: Callable[[str | None], None] | None = None
         self.scheduler = None
 
         self.pending_episodes = TrainEpisodes()
@@ -108,9 +150,17 @@ class TrainSink:
         self._swept_step = 0
         self.zero_output_units = 0
         self.reported_zero_output_windows = 0
+        self._infra_error_types = frozenset(config.infra_error_types)
+        self._infra_error_window: deque[str | None] = deque(maxlen=config.infra_error_window)
+        self._infra_error_count = 0
+        self._infra_warn_counter = 0
 
     def group_size_for(self, env_name: str) -> int:
         return self.train_envs.get(env_name).config.group_size
+
+    def max_off_policy_for(self, env_name: str) -> int:
+        override = getattr(self.train_envs.get(env_name).config, "max_off_policy_steps", None)
+        return override if override is not None else self.config.max_off_policy_steps
 
     def batch_progress(self) -> tuple[int, int, str]:
         if self.batch_size is not None:
@@ -137,6 +187,7 @@ class TrainSink:
 
     async def add(self, episode: vf.Episode) -> TrainBatch | None:
         """Process one completed episode and return a batch when ready."""
+        self._observe_infra_outcome(_episode_infra_error_type(episode, self._infra_error_types))
         await self.process_episode(episode)
         group_id = episode_group_id(episode)
         env_name = episode_env_name(episode)
@@ -163,6 +214,7 @@ class TrainSink:
         an episode to the algorithm or curriculum."""
         if failure.kind != "train":
             raise ValueError(f"TrainSink cannot process a {failure.kind} dispatch failure")
+        self._observe_infra_outcome(f"DispatchFailure:{failure.error.type}")
         self.pending_group_failures[failure.group_id].append(failure)
         if not self._group_complete(failure.group_id, failure.env_name):
             return None
@@ -184,10 +236,18 @@ class TrainSink:
             if self.batch_size is not None
             else self.pending_tokens >= (self.token_batch_size or 0)
         )
-        if ready and self.scheduler is not None and self.batch_size is not None:
+        if not ready:
+            if self.scheduler is not None:
+                self.scheduler.batch_balance_blocked = False
+                self.scheduler.batch_shortfall.clear()
+            return None
+        if self.scheduler is not None and self.batch_size is not None:
             candidates = [(tid, episode_env_name(self.episode_by_trace[tid])) for tid in self.pending_batch]
-            ready = len(self.scheduler.select(candidates, self.batch_size)) == self.batch_size
-        return self.process_batch() if ready else None
+            chosen = self.scheduler.select(candidates, self.batch_size)
+            if len(chosen) != self.batch_size:
+                return None
+            return self.process_batch(chosen)
+        return self.process_batch()
 
     def _drop_stale(self, trace_ids: Iterable[str] | None = None) -> None:
         """Void queued traces past ``max_off_policy_steps``. The batch being
@@ -208,14 +268,12 @@ class TrainSink:
                 return
             self._swept_step = self.progress.step
             trace_ids = list(self.pending_batch)
-        min_version = min_fresh_version(self.progress.step, self.config.max_off_policy_steps)
-        if min_version <= 0:
-            return
         dropped = 0
         for trace_id in trace_ids:
             episode = self.episode_by_trace[trace_id]
             policy = train_work(episode).policy
-            if policy is None or policy.start >= min_version:
+            min_version = min_fresh_version(self.progress.step, self.max_off_policy_for(episode_env_name(episode)))
+            if policy is None or min_version <= 0 or policy.start >= min_version:
                 continue
             samples = self.pending_batch.pop(trace_id)
             if self.token_batch_size is not None:
@@ -226,7 +284,7 @@ class TrainSink:
         if dropped:
             self.stale_drops += dropped
             get_logger().warning(
-                f"Dropped {dropped} queued traces past max_off_policy_steps={self.config.max_off_policy_steps}. "
+                f"Dropped {dropped} queued traces past max_off_policy_steps (default={self.config.max_off_policy_steps}). "
                 "Consider increasing it to avoid this."
             )
 
@@ -365,6 +423,42 @@ class TrainSink:
             self.zero_output_units += survivor_tokens or episode_tokens or self.config.seq_len * n_owed
         self._check_zero_output_budget()
 
+    def _observe_infra_outcome(self, error_type: str | None) -> None:
+        """Update the rolling infra-error window and abort on sustained outage."""
+        if self.on_infra_outcome is not None:
+            self.on_infra_outcome(error_type)
+        threshold = self.config.max_infra_error_rate
+        if threshold is None:
+            return
+        window_size = self.config.infra_error_window
+        if len(self._infra_error_window) == window_size and self._infra_error_window[0] is not None:
+            self._infra_error_count -= 1
+        self._infra_error_window.append(error_type)
+        if error_type is not None:
+            self._infra_error_count += 1
+        if len(self._infra_error_window) < window_size:
+            return
+        rate = self._infra_error_count / window_size
+        if rate >= threshold:
+            breakdown = dict(sorted(Counter(e for e in self._infra_error_window if e is not None).items()))
+            msg = (
+                f"Infra error circuit breaker tripped: {self._infra_error_count}/{window_size} "
+                f"({rate:.1%}) recent train attempts failed with infra errors "
+                f"(threshold={threshold:.1%}, breakdown={breakdown})"
+            )
+            get_logger().error(msg)
+            raise RuntimeError(msg)
+        if rate >= threshold * 0.6:
+            self._infra_warn_counter += 1
+            if self._infra_warn_counter == 1 or self._infra_warn_counter % max(1, window_size // 2) == 0:
+                breakdown = dict(sorted(Counter(e for e in self._infra_error_window if e is not None).items()))
+                get_logger().warning(
+                    f"Elevated rolling infra error rate: {self._infra_error_count}/{window_size} "
+                    f"({rate:.1%} >= {threshold * 0.6:.1%}, abort threshold={threshold:.1%}, breakdown={breakdown})"
+                )
+        else:
+            self._infra_warn_counter = 0
+
     def _check_zero_output_budget(self) -> None:
         target = self.batch_size if self.batch_size is not None else self.token_batch_size
         assert target is not None
@@ -383,15 +477,16 @@ class TrainSink:
                 "check the curriculum admission policy, task difficulty, and staleness drops."
             )
 
-    def process_batch(self) -> TrainBatch:
+    def process_batch(self, chosen: list[str] | None = None) -> TrainBatch:
         items = list(self.pending_batch.items())
         if self.batch_size is not None:
             if self.scheduler is None:
                 selected = items[: self.batch_size]
             else:
-                chosen = self.scheduler.select(
-                    [(tid, episode_env_name(self.episode_by_trace[tid])) for tid, _ in items], self.batch_size
-                )
+                if chosen is None:
+                    chosen = self.scheduler.select(
+                        [(tid, episode_env_name(self.episode_by_trace[tid])) for tid, _ in items], self.batch_size
+                    )
                 if len(chosen) != self.batch_size:
                     raise RuntimeError("Cannot form a complete batch within configured category bounds")
                 selected = [(tid, self.pending_batch[tid]) for tid in chosen]

@@ -1,4 +1,6 @@
+import ctypes
 import gc
+import math
 import os
 import pickle
 import shutil
@@ -27,6 +29,49 @@ if TYPE_CHECKING:
 DEFAULT_TIMEOUT = timedelta(seconds=600)
 
 
+def trim_process_memory(generation: int = 2) -> None:
+    """Run a full Python GC cycle, flush PyTorch's pinned host allocator cache,
+    and ask glibc to release free heap arenas to the OS."""
+    gc.collect(generation)
+    if torch.cuda.is_available() and hasattr(torch._C, "_host_emptyCache"):
+        torch._C._host_emptyCache()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except OSError:
+        pass
+
+
+def get_process_rss_gib() -> float:
+    """Return this process's current resident set size (VmRSS) in GiB."""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) / (1024.0 * 1024.0)
+    except OSError:
+        pass
+    return 0.0
+
+
+def get_node_host_rss_gib(world=None) -> tuple[float, float, int]:
+    """Return ``(local_node_rss_gib, max_node_rss_gib, max_node_idx)`` summed over
+    local ranks on each trainer node."""
+    if world is None:
+        world = get_world()
+    local_rss = get_process_rss_gib()
+    if not (dist.is_initialized() and world.world_size > 1):
+        return local_rss, local_rss, 0
+    node_idx = world.rank // world.local_world_size
+    device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    node_rss = torch.zeros(world.num_nodes, dtype=torch.float64, device=device)
+    node_rss[node_idx] = local_rss
+    dist.all_reduce(node_rss, op=dist.ReduceOp.SUM)
+    max_val, max_idx = node_rss.max(dim=0)
+    return float(node_rss[node_idx].item()), float(max_val.item()), int(max_idx.item())
+
+
 class GarbageCollection:
     """Controls Python garbage collection to avoid stragglers in distributed training.
 
@@ -48,10 +93,10 @@ class GarbageCollection:
         if step > 0 and step % self.interval == 0:
             self._collect()
 
-    def _collect(self, generation: int = 1):
+    def _collect(self, generation: int = 2):
         begin = time.monotonic()
-        gc.collect(generation)
-        get_logger().debug(f"Collected garbage in {format_time(time.monotonic() - begin)}")
+        trim_process_memory(generation=generation)
+        get_logger().debug(f"Collected garbage and trimmed heap in {format_time(time.monotonic() - begin)}")
 
 
 def prepare_gradient_offload(
@@ -209,37 +254,57 @@ def print_sample(input_ids: list[int], loss_mask: list[bool], tokenizer: PreTrai
     rich_print(text)
 
 
-def flexible_all_gather(tensor: Tensor) -> Tensor:
-    """
-    All-gather a 1D tensor between all ranks, with potentially different numbr of element per rank.
-    Returns a tensor of shape (world_size * max_numel, dtype=tensor.dtype, device=tensor.device)
-    """
+def flexible_all_gather(tensor: Tensor, lengths: list[int] | None = None) -> Tensor:
+    """Gather uneven 1D tensors and return their concatenation without padding."""
 
     assert tensor.ndim == 1, "Can only flexibly all-gather 1D tensors"
 
-    if dist.get_world_size() == 1:
+    size = dist.get_world_size()
+    if size == 1:
         return tensor
 
-    # Find the tensor with the most elements
+    if lengths is None:
+        counts = torch.empty(size, dtype=torch.int64, device=tensor.device)
+        dist.all_gather_single(counts, counts.new_tensor([tensor.numel()]))
+        lengths = counts.tolist()
+    max_numel = max(lengths)
+    if not max_numel:
+        return tensor
     local_numel = tensor.numel()
-    local_numel_tensor = torch.tensor(local_numel, device=tensor.device)
-    all_numel_tensors = [torch.tensor(0, device=tensor.device) for _ in range(dist.get_world_size())]
-    dist.all_gather(all_numel_tensors, local_numel_tensor)
-    all_numels = [numel.item() for numel in all_numel_tensors]
-    max_numel = int(max(all_numels))
 
     # Pad the tensor with zeros if it has less elements than the maximum
     if local_numel < max_numel:
         tensor = torch.cat([tensor, torch.zeros(max_numel - local_numel, dtype=tensor.dtype, device=tensor.device)])
 
-    # All-gather the tensors
-    all_tensors = [
-        torch.zeros(max_numel, dtype=tensor.dtype, device=tensor.device) for _ in range(dist.get_world_size())
-    ]
-    dist.all_gather(all_tensors, tensor)
-    all_tensors_unpadded = torch.cat([tensor[:numel] for tensor, numel in zip(all_tensors, all_numels)])
+    gathered = tensor.new_empty(size * max_numel)
+    dist.all_gather_single(gathered, tensor.contiguous())
+    if min(lengths) == max_numel:
+        return gathered
+    return torch.cat([row[:n] for row, n in zip(gathered.view(size, max_numel), lengths, strict=True)])
 
-    return all_tensors_unpadded
+
+def _token_summary(values: list[Tensor]) -> tuple[int, float, float, float]:
+    """Count, mean, sum of squared deviations and maximum of local CPU samples."""
+    data = torch.cat(values) if values else None
+    if data is None or not data.numel():
+        return 0, 0.0, 0.0, -math.inf
+    variance, mean = torch.var_mean(data.double(), correction=0)
+    return data.numel(), mean.item(), variance.item() * data.numel(), data.max().item()
+
+
+def _merge_token_summaries(parts: list[tuple[int, float, float, float]]) -> dict[str, float]:
+    """Combine uneven and missing ranks using the parallel variance formula."""
+    count = sum(n for n, *_ in parts)
+    if not count:
+        return dict.fromkeys(("mean", "std", "max"), math.nan)
+    mean = sum(n * m for n, m, _, _ in parts) / count
+    total = sum(ss + n * (m - mean) ** 2 for n, m, ss, _ in parts)
+    maxima = [mx for _, _, _, mx in parts]
+    return {
+        "mean": mean,
+        "std": math.sqrt(total / (count - 1)) if count > 1 else math.nan,
+        "max": math.nan if any(math.isnan(x) for x in maxima) else max(maxima),
+    }
 
 
 class Tensors(defaultdict):
@@ -249,21 +314,51 @@ class Tensors(defaultdict):
         assert dist.is_initialized(), "Tensors requires a distributed environment"
         super().__init__(list)
 
-    def compute_stats(self) -> dict[str, float | int]:
+    def compute_stats(
+        self, *, summarize_rl_tokens: bool = False, score_cp: tuple[int, int] | None = None
+    ) -> dict[str, float | int]:
         """Synchronize the tensor statistic across all ranks for each key and compute relevant statistics."""
 
-        local_keys = list(self.keys())
-        gathered_keys: list[list[str] | None] = [None] * dist.get_world_size()
-        dist.all_gather_object(gathered_keys, local_keys)
-        keys = sorted({key for rank_keys in gathered_keys if rank_keys is not None for key in rank_keys})
+        # The RL monitor only retains mean/std/max for these keys. Piggyback
+        # four numbers per key on the existing key exchange instead of gathering
+        # millions of padded token values per rank for discarded medians.
+        summaries = {}
+        if summarize_rl_tokens:
+            for key in list(self):
+                if key.startswith(("entropy/", "mismatch_kl/")):
+                    summaries[key] = _token_summary(self.pop(key))
+        # Score centering operates on the full gathered sequence on each
+        # CP peer. Partition the identical observations before the global
+        # exchange. Keep the replicated sample std convention below.
+        if score_cp is not None:
+            rank, size = score_cp
+            for key, values in self.items():
+                if key.startswith("sc_"):
+                    self[key] = [value[rank::size] for value in values]
+        layout = {
+            key: (sum(value.numel() for value in values), values[0].dtype) for key, values in self.items() if values
+        }
+        gathered: list = [None] * dist.get_world_size()
+        dist.all_gather_object(gathered, (layout, summaries))
+        keys = sorted({key for rank_keys, _ in gathered for key in rank_keys})
 
         metrics = {}
+        for key in sorted({key for _, part in gathered for key in part}):
+            summary = _merge_token_summaries([part[key] for _, part in gathered if key in part])
+            metrics.update({f"{key}/{stat}": value for stat, value in summary.items()})
         for key in keys:
             # All-gather tensors across steps and ranks (get global distribution)
             values = self.pop(key, [])
-            tensors = torch.cat(values, dim=0).to("cuda") if values else torch.empty(0, device="cuda")
+            lengths = [meta[key][0] if key in meta else 0 for meta, _ in gathered]
+            dtype = next(meta[key][1] for meta, _ in gathered if key in meta)
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            tensors = (
+                torch.cat(values).to(device=device, dtype=dtype)
+                if values
+                else torch.empty(0, device=device, dtype=dtype)
+            )
             assert tensors.ndim == 1, "Can only aggregate 1D tensors"
-            tensors = flexible_all_gather(tensors)
+            tensors = flexible_all_gather(tensors, lengths)
             assert tensors.ndim == 1, "Can only aggregate 1D tensors"
 
             # Handle empty tensors (can happen when all rollouts in a batch fail)
@@ -278,12 +373,11 @@ class Tensors(defaultdict):
             # Compute relevant tensor statistics
             metrics[f"{key}/mean"] = tensors.mean().item()
             metrics[f"{key}/median"] = torch.median(tensors).item()
-            metrics[f"{key}/std"] = tensors.std().item()
+            repeats = score_cp[1] if score_cp is not None and key.startswith("sc_") else 1
+            metrics[f"{key}/std"] = tensors.std(correction=1 / repeats).item()
             metrics[f"{key}/min"] = tensors.min().item()
             metrics[f"{key}/max"] = tensors.max().item()
-
-            # Add back all-gathered tensors to self
-            self[key].append(tensors.tolist())
+            del values, tensors
 
         return metrics
 

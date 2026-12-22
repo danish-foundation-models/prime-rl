@@ -37,9 +37,19 @@ class CPContext:
         return self.cp_world_size > 1
 
 
-def setup_context_parallel(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims) -> None:
+def setup_context_parallel(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims) -> dist.ProcessGroup:
     cp_group = parallel_dims.world_mesh["cp"].get_group()
     cp_rank = parallel_dims.world_mesh["cp"].get_local_rank()
+    if (
+        torch.version.hip is not None
+        and config.cp_style == "ulysses"
+        and parallel_dims.cp > 1
+        and cp_group is dist.group.WORLD
+    ):
+        # A CP-only mesh reuses WORLD for both FSDP and Ulysses. On ROCm
+        # their overlapping streams can deadlock in backward. Every rank
+        # belongs to this group, in the same order as the mesh.
+        cp_group = dist.new_group(group_desc="ulysses")
 
     if config.cp_style == "ring":
         # Delayed imports: both modules live under trainer.models, which imports back into
@@ -68,6 +78,7 @@ def setup_context_parallel(model: nn.Module, config: ModelConfig, parallel_dims:
         module.cp_context = cp_context
 
     get_logger().info(f"Configured {config.cp_style} context parallelism (cp={parallel_dims.cp})")
+    return cp_group
 
 
 def shard_for_cp(t: torch.Tensor, cp_rank: int, cp_world_size: int, seq_dim: int = 1) -> torch.Tensor:

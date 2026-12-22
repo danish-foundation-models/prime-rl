@@ -1,5 +1,6 @@
 import copy
 import heapq
+import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -108,8 +109,37 @@ def _count_dense_and_moe_layers(config: Any) -> tuple[int, int]:
     return num_dense, num_moe
 
 
+def nemotron_h_active_mm_params(config: Any) -> int:
+    """Active matmul weights of the training backbone, excluding the unused MTP head.
+
+    The three block types replace one another. Only routed experts operate
+    in the latent space. Both expert paths use two non-gated projections.
+    """
+    layers = config.layers_block_type
+    hidden = config.hidden_size
+    attention = 2 * hidden * config.head_dim * (config.num_attention_heads + config.num_key_value_heads)
+    inner = config.mamba_num_heads * config.mamba_head_dim
+    # Mamba in_proj (gate, x, B, C, dt) and out_proj. Excludes conv and scan.
+    mamba = hidden * (3 * inner + 2 * config.n_groups * config.ssm_state_size + config.mamba_num_heads)
+    latent = config.moe_latent_size or hidden
+    router = hidden * config.n_routed_experts
+    projections = 2 * hidden * latent if config.moe_latent_size is not None else 0
+    routed = 2 * latent * config.moe_intermediate_size * config.num_experts_per_tok
+    shared = 2 * hidden * config.moe_shared_expert_intermediate_size
+    return (
+        hidden * config.vocab_size
+        + layers.count("attention") * attention
+        + layers.count("mamba") * mamba
+        + layers.count("moe") * (router + projections + routed + shared)
+    )
+
+
 def _packing_cost_coeffs(config: Any) -> tuple[int, int]:
     """Return the (linear, quadratic) coefficients of the per-sequence forward FLOPs."""
+    if getattr(config, "model_type", None) == "nemotron_h":
+        quadratic = config.layers_block_type.count("attention") * _attention_flops_per_token_squared(config)
+        return 2 * nemotron_h_active_mm_params(config), quadratic
+
     hidden_size = config.hidden_size
     num_dense_layers, num_moe_layers = _count_dense_and_moe_layers(config)
     qkv_per_token = _qkv_projection_flops_per_token(config)
@@ -293,33 +323,80 @@ def _topk_array(payload, n, dtype):
     return np.frombuffer(payload.data, dtype=dtype).reshape(payload.shape)
 
 
-def _topk_encode(a):
-    return EncodedTensor(dtype=str(a.dtype), shape=list(a.shape), data=a.tobytes())
+def _sampler_topk_arrays(sample: TrainingSample | MicroBatch, n: int):
+    """Validate dense or indexed evidence independently of the training mask."""
+    data = sample.sampler_topk_positions
+    if sample.sampler_topk_ids is None:
+        if sample.sampler_topk_logprobs is not None or data is not None:
+            raise ValueError("Sampler probabilities or positions without token IDs")
+        return None
+    positions = np.frombuffer(data, dtype=np.int32) if data is not None else None
+    if (
+        positions is not None
+        and positions.size
+        and (positions[0] < 0 or positions[-1] >= n or np.any(positions[1:] <= positions[:-1]))
+    ):
+        raise ValueError("Invalid sampler top-k token positions")
+    rows = len(positions) if positions is not None else n
+    ids = _topk_array(sample.sampler_topk_ids, rows, "int32")
+    logps = _topk_array(sample.sampler_topk_logprobs, rows, "float32")
+    if ids.shape != logps.shape:
+        raise ValueError("Sampler head shape mismatch")
+    return ids, logps, positions
+
+
+def decode_sampler_topk(batch: MicroBatch) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Restore writable, token-aligned sampler evidence at the trainer boundary."""
+    n = len(batch.input_ids)
+    evidence = _sampler_topk_arrays(batch, n)
+    if evidence is None:
+        return None, None
+    ids, logps, positions = evidence
+    if positions is None:
+        return ids.copy(), logps.copy()
+    full_ids = np.full((n, ids.shape[1]), -1, dtype=np.int32)
+    full_logps = np.zeros(full_ids.shape, dtype=np.float32)
+    full_ids[positions] = ids
+    full_logps[positions] = logps
+    return full_ids, full_logps
 
 
 def _pack_sampler_topk(samples):
-    supplied = [s for s in samples if s.sampler_topk_ids is not None]
-    if not supplied:
-        if any(s.sampler_topk_logprobs is not None for s in samples):
-            raise ValueError("Sampler probabilities without token IDs")
-        return None, None
-    k = supplied[0].sampler_topk_ids.shape[1]
+    parts = [_sampler_topk_arrays(sample, len(sample.input_ids)) for sample in samples]
+    head = next((part for part in parts if part is not None), None)
+    if head is None:
+        return None, None, None
+    k = head[0].shape[1]
+    compact = any(part is not None and part[2] is not None for part in parts)
+    positions = []
     ids, values = [], []
-    for sample in samples:
+    rows = offset = 0
+    for sample, part in zip(samples, parts, strict=True):
         n = len(sample.input_ids)
-        if sample.sampler_topk_ids is None:
-            if sample.sampler_topk_logprobs is not None:
-                raise ValueError("Sampler probabilities without token IDs")
-            ids.append(np.full((n, k), -1, dtype=np.int32))
-            values.append(np.zeros((n, k), dtype=np.float32))
+        if part is None:
+            if not compact:
+                ids.append(b"\xff" * (4 * n * k))
+                values.append(bytes(4 * n * k))
+                rows += n
         else:
-            a = _topk_array(sample.sampler_topk_ids, n, "int32")
-            b = _topk_array(sample.sampler_topk_logprobs, n, "float32")
-            if a.shape != (n, k) or b.shape != a.shape:
+            a, _, indices = part
+            if a.shape[1] != k:
                 raise ValueError("Sampler top-k widths must match in packed batches")
-            ids.append(a)
-            values.append(b)
-    return _topk_encode(np.concatenate(ids)), _topk_encode(np.concatenate(values))
+            if compact:
+                if indices is None:
+                    indices = np.arange(n, dtype=np.int32)
+                positions.append((indices + offset).tobytes())
+            ids.append(sample.sampler_topk_ids.data)
+            values.append(sample.sampler_topk_logprobs.data)
+            rows += len(a)
+        offset += n
+    # The validated tensors are already contiguous int32/float32 byte
+    # strings. join reuses a single span and copies multiple spans once.
+    return (
+        EncodedTensor(dtype="int32", shape=[rows, k], data=b"".join(ids)),
+        EncodedTensor(dtype="float32", shape=[rows, k], data=b"".join(values)),
+        b"".join(positions) if compact else None,
+    )
 
 
 def _empty_sampling_mask(num_tokens: int) -> SamplingMask:
@@ -454,13 +531,8 @@ def prepare_sample(training_example: TrainingSample, seq_len: int) -> MicroBatch
     sampling_mask = training_example.sampling_mask
     sampler_topk_ids = training_example.sampler_topk_ids
     sampler_topk_logprobs = training_example.sampler_topk_logprobs
-    if sampler_topk_ids is not None:
-        a = _topk_array(sampler_topk_ids, len(input_ids), "int32")
-        b = _topk_array(sampler_topk_logprobs, len(input_ids), "float32")
-        if a.shape != b.shape:
-            raise ValueError("Sampler head shape mismatch")
-        sampler_topk_ids = _topk_encode(a[:seq_len])
-        sampler_topk_logprobs = _topk_encode(b[:seq_len])
+    sampler_topk_positions = training_example.sampler_topk_positions
+    topk = _sampler_topk_arrays(training_example, len(input_ids))
 
     if len(input_ids) > seq_len:
         # Multimodal: never split an image's placeholder block — cut to a whole-image boundary
@@ -486,6 +558,13 @@ def prepare_sample(training_example: TrainingSample, seq_len: int) -> MicroBatch
             routed_experts = _slice_routed_experts(routed_experts, cut)
         if sampling_mask is not None:
             sampling_mask = _slice_sampling_mask(sampling_mask, cut)
+        if topk is not None:
+            rows = cut
+            if topk[2] is not None:
+                rows = int(np.searchsorted(topk[2], cut))
+                sampler_topk_positions = topk[2][:rows].tobytes()
+            sampler_topk_ids = _slice_encoded(sampler_topk_ids, rows)
+            sampler_topk_logprobs = _slice_encoded(sampler_topk_logprobs, rows)
         if mm_token_type_ids is not None:
             mm_token_type_ids = mm_token_type_ids[:cut]
         env_names = env_names[:cut]
@@ -538,6 +617,7 @@ def prepare_sample(training_example: TrainingSample, seq_len: int) -> MicroBatch
         sampling_mask=sampling_mask,
         sampler_topk_ids=sampler_topk_ids,
         sampler_topk_logprobs=sampler_topk_logprobs,
+        sampler_topk_positions=sampler_topk_positions,
         mm_token_type_ids=mm_token_type_ids,
         env_names=env_names,
         mm_kwargs=mm_kwargs,
@@ -697,7 +777,7 @@ def _materialize_bin(bin_content: _MicroBatchBin) -> MicroBatch:
         trace_ids.extend(sample.trace_ids or [""] * len(sample.sequence_lengths))
         branch_indices.extend(sample.branch_indices or [-1] * len(sample.sequence_lengths))
 
-    sampler_topk_ids, sampler_topk_logprobs = _pack_sampler_topk(bin_content.samples)
+    sampler_topk_ids, sampler_topk_logprobs, sampler_topk_positions = _pack_sampler_topk(bin_content.samples)
     sequence_lengths = [len(sample.input_ids) for sample in bin_content.samples]
     assert sum(sequence_lengths) == len(input_ids), (sequence_lengths, len(input_ids))
     assert sum(seq_lens) == len(input_ids), (seq_lens, len(input_ids))
@@ -715,6 +795,7 @@ def _materialize_bin(bin_content: _MicroBatchBin) -> MicroBatch:
         sampling_mask=sampling_mask,
         sampler_topk_ids=sampler_topk_ids,
         sampler_topk_logprobs=sampler_topk_logprobs,
+        sampler_topk_positions=sampler_topk_positions,
         mm_token_type_ids=mm_token_type_ids,
         env_names=env_names,
         mm_kwargs=mm_kwargs,
@@ -795,7 +876,16 @@ def _distribute_group(
         return [[] for _ in range(num_train_workers)]
 
     weights = [bin_cost(micro_batch.sequence_lengths) for micro_batch in group]
-    partitions = balanced_partition(weights, num_train_workers)
+    if os.environ.get("PRIME_RL_ALIGN_MICROBATCHES") == "1" and num_train_workers > 1:
+        # FSDP synchronizes every microstep. The initial KK state gives each
+        # rank exactly one item from every consecutive cost-sorted cohort.
+        # Keep those cohorts together to minimize the sum of step maxima.
+        # Swapping across cohorts can improve rank totals but add idle time.
+        partitions = _karmarkar_karp(weights, num_train_workers)
+        for partition in partitions:
+            partition.sort(key=weights.__getitem__, reverse=True)
+    else:
+        partitions = balanced_partition(weights, num_train_workers)
     return [[group[i] for i in partition] for partition in partitions]
 
 
@@ -846,11 +936,14 @@ def pad_micro_batch(micro_batch: MicroBatch, pad_to_multiple_of: int) -> MicroBa
         _pad_routed_experts(micro_batch, padding_size)
     if micro_batch.sampling_mask is not None:
         _pad_sampling_mask(micro_batch, padding_size)
-    for name, fill, dtype in [("sampler_topk_ids", -1, "int32"), ("sampler_topk_logprobs", 0, "float32")]:
+    for name, fill, dtype in [("sampler_topk_ids", b"\xff", "int32"), ("sampler_topk_logprobs", b"\x00", "float32")]:
         payload = getattr(micro_batch, name)
-        if payload is not None:
+        if payload is not None and micro_batch.sampler_topk_positions is None:
             a = _topk_array(payload, len(micro_batch.input_ids) - padding_size, dtype)
-            setattr(micro_batch, name, _topk_encode(np.pad(a, ((0, padding_size), (0, 0)), constant_values=fill)))
+            data = payload.data + fill * (padding_size * a.strides[0])
+            setattr(
+                micro_batch, name, EncodedTensor(dtype=dtype, shape=[len(micro_batch.input_ids), a.shape[1]], data=data)
+            )
     micro_batch.env_names.extend([""] * padding_size)
 
     return micro_batch
@@ -916,6 +1009,9 @@ def _make_dummy_batch(source: MicroBatch) -> MicroBatch:
     dummy.ref_kl_weights = None
     # Fully loss-masked, so replaying sampling masks would be pure wasted work.
     dummy.sampling_mask = None
+    dummy.sampler_topk_ids = None
+    dummy.sampler_topk_logprobs = None
+    dummy.sampler_topk_positions = None
     # The copied identity would double-annotate the source's traces.
     dummy.trace_ids = None
     dummy.branch_indices = None

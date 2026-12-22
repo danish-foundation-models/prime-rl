@@ -1,5 +1,6 @@
 import bisect
 import gc
+import os
 import shutil
 import time
 from dataclasses import asdict, dataclass
@@ -25,6 +26,8 @@ from prime_rl.trainer.models.fusions import (
     write_back_loaded_packed_optimizer_state,
 )
 from prime_rl.trainer.optim import OffloadOptimizer, OptimizerLike
+from prime_rl.trainer.streaming_dcp import SequentialFileSystemReader, StreamingFileSystemWriter
+from prime_rl.trainer.utils import trim_process_memory
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.utils import get_all_ckpt_steps, get_ckpt_dir, get_step_path
@@ -208,8 +211,18 @@ class CheckpointManager:
             torch.distributed.barrier()
             torch.save(dataloader.state_dict(), dataloader_dir / f"rank_{self.world.rank}.pt")
 
-        # Save sharded state
-        dcp_save(state_dict, checkpoint_id=path)
+        # Save sharded state using the streaming writer (avoids PyTorch 2.13's
+        # tensor_dict retention bug during TORCH_SAVE).
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+        trim_process_memory()
+        dcp_save(state_dict, storage_writer=StreamingFileSystemWriter(path))
+        del state_dict
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+        trim_process_memory()
 
         self.logger.debug(f"Saved training checkpoint in {format_time(time.perf_counter() - start_time)}")
 
@@ -229,11 +242,19 @@ class CheckpointManager:
         # Load sharded state
         app_state = AppState(model, optimizers if not self.skip_optimizer else [], scheduler, progress)
         state_dict = {"app": app_state}
-        dcp_load(state_dict=state_dict, checkpoint_id=path)
+        if os.getenv("PRIME_RL_SEQUENTIAL_DCP_LOAD") == "1":
+            dcp_load(state_dict=state_dict, storage_reader=SequentialFileSystemReader(path))
+        else:
+            dcp_load(state_dict=state_dict, checkpoint_id=path)
+        del state_dict, app_state
         if self.skip_optimizer:
             for optimizer in optimizers:
                 if isinstance(optimizer, OffloadOptimizer):
                     optimizer.finish_model_only_checkpoint_load()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+        trim_process_memory()
 
         # Load the dataloader
         if dataloader is not None:

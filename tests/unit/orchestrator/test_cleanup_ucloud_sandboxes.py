@@ -50,3 +50,79 @@ labels = ["native-label"]
     cleanup = _cleanup_module()
 
     assert cleanup._ucloud_labels(config) == ["native-label"]
+
+
+def test_matches_labels_supports_kv_and_isolates_other_jobs():
+    cleanup = _cleanup_module()
+
+    kv = cleanup._parse_label_kv(["slurm_job_id=24502206", "prl_run_id=abc-123"])
+    assert cleanup._matches_labels({"slurm_job_id": "24502206", "run": "r1"}, bool_labels=set(), kv_labels=kv)
+    assert cleanup._matches_labels({"prl_run_id": "abc-123"}, bool_labels=set(), kv_labels=kv)
+    assert not cleanup._matches_labels({"slurm_job_id": "99999999", "run": "r1"}, bool_labels=set(), kv_labels=kv)
+    assert not cleanup._matches_labels({"run": "r1"}, bool_labels=set(), kv_labels=kv)
+
+
+def test_delete_sandboxes_parallel_and_deadline():
+    cleanup = _cleanup_module()
+    deleted: list[str] = []
+
+    class FakeClient:
+        def delete_sandbox(self, sid: str) -> None:
+            deleted.append(sid)
+
+    attempted, ok, failed = cleanup._delete_sandboxes(
+        FakeClient(),
+        ["sb-1", "sb-2", "sb-3"],
+        dry_run=False,
+        max_workers=4,
+        deadline=None,
+    )
+    assert (attempted, ok, failed) == (3, 3, 0)
+    assert sorted(deleted) == ["sb-1", "sb-2", "sb-3"]
+
+    # Expired deadline skips deletes cleanly.
+    deleted.clear()
+    attempted, ok, failed = cleanup._delete_sandboxes(
+        FakeClient(),
+        ["sb-4", "sb-5"],
+        dry_run=False,
+        max_workers=2,
+        deadline=0.0,
+    )
+    assert (attempted, ok, failed) == (2, 0, 2)
+    assert deleted == []
+
+
+def test_stamp_ucloud_job_labels_injects_per_job_ids():
+    from prime_rl.entrypoints.env_server import stamp_ucloud_job_labels
+
+    config_data = {
+        "taskset": {"id": "multiswe"},
+        "agent": {
+            "runtime": {
+                "type": "ucloud",
+                "labels": {"run": "munin2-1-lumi-r1-20261204"},
+            }
+        },
+        "other_agent": {
+            "runtime": {
+                "type": "prime",
+                "labels": ["keep-me"],
+            }
+        },
+    }
+    stamped = stamp_ucloud_job_labels(
+        config_data,
+        environ={
+            "SLURM_JOB_ID": "24509999",
+            "PRL_RUN_ID": "uuid-test-1234",
+            "PRL_RUN_NAME": "rl-munin2-1-test",
+        },
+    )
+    assert stamped["agent"]["runtime"]["labels"] == {
+        "run": "munin2-1-lumi-r1-20261204",
+        "slurm_job_id": "24509999",
+        "prl_run_id": "uuid-test-1234",
+        "prl_run_name": "rl-munin2-1-test",
+    }
+    assert stamped["other_agent"]["runtime"]["labels"] == ["keep-me"]

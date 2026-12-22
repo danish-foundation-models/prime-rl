@@ -101,6 +101,59 @@ def test_category_batch_target_and_unavailable_category():
     assert len(scheduler.select(relaxed, 128)) == 128
 
 
+def test_refill_replays_one_short_at_double_batch_depth():
+    targets = {"large": 480, "math": 24, "perf": 8}
+    sources = [("large", "large", 1, 8), ("math", "math", 1, 8), ("p1", "perf", 1, 8), ("p2", "perf", 1, 8)]
+    scheduler = ThroughputScheduler(
+        sources, 2048, category_targets=targets, batch_size=512, batch_tolerance=4, max_surplus=12, refill_groups=2
+    )
+    scheduler.startup_dispatched = 900
+    ready = {"large": 976, "math": 21, "p1": 3}
+    rows = category_rows(**ready)
+    assert not scheduler.select(rows, 512)
+    assert scheduler.batch_shortfall == {"perf": 1}
+    # One unfinished group in perf, two in math. A slow sibling may hold
+    # back the entire group. The next launch should replenish perf.
+    busy = {"math": 16, "p2": 8}
+    assert scheduler.choose_sources(ready, busy, 788) in ({"p1"}, {"p2"})
+    assert scheduler.choose_sources(ready, busy, 788, available={"large", "p2"}) == {"p2"}
+    assert scheduler.choose_sources(ready, busy, 788, available={"large"}) == {"large"}
+    assert not scheduler.choose_sources(ready, busy, 788, buffered_tokens=100, token_limit=100)
+    assert not scheduler.choose_sources(ready, busy, 788, available=set())
+    # The refill changes only the launch order. No short batch or quota relaxation.
+    rows += category_rows(p2=8)
+    ids = scheduler.select(rows, 512)
+    assert len(set(ids)) == 512
+    assert not scheduler.batch_shortfall
+    assert sum(dict(rows)[i] in ("p1", "p2") for i in ids) >= 4
+
+
+def test_refill_respects_group_cap_and_carries_served_counts_across_resume():
+    base = category_scheduler()
+    base.consume(["swe"] * 72 + ["terminal"] * 40 + ["sql"] * 8 + ["search"] * 8)
+    scheduler = ThroughputScheduler(
+        CATEGORY_SOURCES, 512, category_targets=CATEGORY_TARGETS, batch_size=128, refill_groups=3
+    )
+    scheduler.load_state_dict(base.state_dict())
+    assert scheduler.family_served == CATEGORY_TARGETS
+    # One fast source, one group's worth of work per batch. A low
+    # duration estimate must not prevent speculative refill.
+    scheduler.duration["sql"] = 1
+    ready = dict(swe=200, terminal=100, search=24)
+    assert scheduler.choose_sources(ready, {"sql": 16}, 256) == {"sql"}
+    assert scheduler.choose_sources(ready, {"sql": 24}, 256) - {"sql"}
+    assert scheduler.last_group_budgets["sql"] == 3
+    scheduler.yield_rate["sql"] = 0.1
+    assert scheduler.choose_sources(ready, {"sql": 8 * 17}, 256) == {"sql"}
+    assert scheduler.choose_sources(ready, {"sql": 8 * 30}, 256) - {"sql"}
+    assert scheduler.last_group_budgets["sql"] <= 17 * scheduler.scope_demand["sql"]
+
+
+def test_reject_category_without_any_enabled_source():
+    with pytest.raises(ValueError, match="positive-weight"):
+        ThroughputScheduler([("a", "a", 1, 8), ("b", "b", 0, 8)], 64, category_targets={"a": 1, "b": 1}, batch_size=16)
+
+
 def test_category_surplus_cannot_accumulate_forever():
     scheduler = category_scheduler()
     for _ in range(4):

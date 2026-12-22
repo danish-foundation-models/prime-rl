@@ -1,26 +1,26 @@
+from __future__ import annotations
+
 import os
 import pickle
 from pathlib import Path
-from typing import Callable, Generator
+from typing import TYPE_CHECKING, Callable, Generator
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch import Tensor
 from torch.distributed.tensor import DTensor
-from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
-from vllm.distributed.utils import StatelessProcessGroup
 
 from prime_rl.configs.trainer import NCCLWeightBroadcastConfig
 from prime_rl.trainer.conversion_utils import get_max_layer_num
-from prime_rl.trainer.models import PreTrainedModelPrimeRL
-from prime_rl.trainer.utils import get_world
+from prime_rl.trainer.world import get_world
 from prime_rl.transports.weights.base import WeightReceiver, WeightSender
 from prime_rl.utils.logger import get_logger
-from prime_rl.utils.nccl import disable_nccl_p2p_if_unavailable
 from prime_rl.utils.vlm import get_layer_prefix
-from prime_rl.utils.weight_broadcast import WeightBroadcastCommunicator
 from prime_rl.utils.weights import resolve_wire_dtype
+
+if TYPE_CHECKING:
+    from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 
 
 def broadcast_integer(integer: int, communicator: PyNcclCommunicator) -> None:
@@ -121,6 +121,8 @@ def preprocess_layer_checkpoint(
     layer_state_dict: dict[str, Tensor],
     layer_idx: int,
 ) -> dict[str, Tensor]:
+    from prime_rl.trainer.models import PreTrainedModelPrimeRL
+
     if isinstance(model, PreTrainedModelPrimeRL) and model.is_prime_state_dict(layer_state_dict):
         model.convert_layer_to_hf(layer_state_dict, layer_idx)
         return layer_state_dict
@@ -157,6 +159,11 @@ class NCCLBroadcaster:
         self.quantize_in_weight_transfer = quantize_in_weight_transfer
 
         if self.world.is_master:
+            from vllm.distributed.utils import StatelessProcessGroup
+
+            from prime_rl.utils.nccl import disable_nccl_p2p_if_unavailable
+            from prime_rl.utils.weight_broadcast import WeightBroadcastCommunicator
+
             disable_nccl_p2p_if_unavailable()
             # Trainer is on rank 0 in process group with all inference GPUs
             pg = StatelessProcessGroup.create(
@@ -188,9 +195,11 @@ class NCCLBroadcaster:
         keep_in_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
         for layer_id, layer_state_dict in filter_state_dict_by_layers(state_dict, num_layers, layer_prefix):
             layer_state_dict = resolve_dtensors(layer_state_dict, keep_in_fp32, self.dtype)
-            layer_state_dict = preprocess_fn(model, layer_state_dict, layer_id)
             if self.world.is_master:
+                layer_state_dict = preprocess_fn(model, layer_state_dict, layer_id)
                 broadcast_state_dict(layer_state_dict, self.communicator)
+            del layer_state_dict
+        del state_dict
 
 
 class NCCLWeightSender(WeightSender):

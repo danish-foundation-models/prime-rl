@@ -8,8 +8,9 @@ import torch
 from prime_rl.configs.trainer import ScoreCenteringLossConfig
 from prime_rl.trainer.batch import _materialize_bin, _MicroBatchBin, pad_micro_batch, prepare_sample
 from prime_rl.trainer.models.layers.lm_head import FusedOutputLinear
+from prime_rl.trainer.rl.data import DataLoader
 from prime_rl.trainer.rl.loss import LossInputs, ScoreCenteringLoss, shift_tensor_left, shift_tensor_right
-from prime_rl.transports.batch.types import EncodedTensor, TrainingSample
+from prime_rl.transports.batch.types import EncodedTensor, MicroBatch, TrainingSample
 
 
 def _loss(logits, q_log, ids, labels, mode):
@@ -111,9 +112,13 @@ def _encoded(a):
     return EncodedTensor(dtype=str(a.dtype), shape=list(a.shape), data=a.tobytes())
 
 
-def test_topk_transport_truncate_pack_pad_and_label_shift():
+@pytest.mark.parametrize("compact", [False, True])
+def test_topk_transport_truncate_pack_pad_and_label_shift(compact):
     ids = np.arange(10, dtype=np.int32).reshape(5, 2)
     logps = -np.arange(10, dtype=np.float32).reshape(5, 2)
+    positions = np.array([1, 2, 4], dtype=np.int32)
+    ids[[0, 3]] = -1
+    logps[[0, 3]] = 0.0
     sample = TrainingSample(
         token_ids=[1, 2, 3, 4, 5],
         mask=[False, True, True, False, True],
@@ -121,8 +126,9 @@ def test_topk_transport_truncate_pack_pad_and_label_shift():
         temperatures=[1] * 5,
         env_name="test",
         advantages=[1] * 5,
-        sampler_topk_ids=_encoded(ids),
-        sampler_topk_logprobs=_encoded(logps),
+        sampler_topk_ids=_encoded(ids[positions] if compact else ids),
+        sampler_topk_logprobs=_encoded(logps[positions] if compact else logps),
+        sampler_topk_positions=positions.tobytes() if compact else None,
     )
     sample = msgspec.msgpack.decode(msgspec.msgpack.encode(sample), type=TrainingSample)
     one = prepare_sample(sample, 3)
@@ -131,10 +137,13 @@ def test_topk_transport_truncate_pack_pad_and_label_shift():
     )
     packed = _materialize_bin(_MicroBatchBin(samples=[one, other], length=5))
     packed = pad_micro_batch(packed, 8)
-    result = np.frombuffer(packed.sampler_topk_ids.data, dtype=np.int32).reshape(8, 2)
-    np.testing.assert_array_equal(result[:3], ids[:3])
-    assert (result[3:] == -1).all()
-    tensor = torch.tensor(result).unsqueeze(0)
+    packed = msgspec.msgpack.decode(msgspec.msgpack.encode(packed), type=MicroBatch)
+    loaded = DataLoader.__new__(DataLoader)._micro_batch_to_tensor(packed)
+    tensor = loaded["sampler_topk_ids"]
+    np.testing.assert_array_equal(tensor[0, :3], ids[:3])
+    assert (tensor[0, 3:] == -1).all()
+    np.testing.assert_array_equal(loaded["sampler_topk_logprobs"][0, :3], logps[:3])
+    assert (loaded["sampler_topk_logprobs"][0, 3:] == 0).all()
     shifted = shift_tensor_right(shift_tensor_left(tensor, -1), -1)
     torch.testing.assert_close(shifted[:, 1:], tensor[:, 1:])
 
@@ -192,10 +201,19 @@ def test_renderer_head_parser_and_trace_wire_alignment():
         sampler_topk_ids=ids,
         sampler_topk_logprobs=logps,
     )
-    a, b = _encode_sampler_topk(Branch(index=0, nodes=[prompt, node, prompt, second]))
+    branch = Branch(index=0, nodes=[prompt, node, prompt, second])
+    a, b, positions = _encode_sampler_topk(branch)
+    assert positions is None
     out = np.frombuffer(a.data, dtype=np.int32).reshape(a.shape)
     np.testing.assert_array_equal(out[[3, 4, 8, 9]], np.concatenate([ids, ids]))
     assert (out[[0, 1, 2, 5, 6, 7]] == -1).all()
+    probs = np.frombuffer(b.data, dtype=np.float32).reshape(b.shape)
+    np.testing.assert_array_equal(probs[[3, 4, 8, 9]], np.concatenate([logps, logps]))
+    assert (probs[[0, 1, 2, 5, 6, 7]] == 0).all()
+    a, b, positions = _encode_sampler_topk(branch, compact=True)
+    np.testing.assert_array_equal(np.frombuffer(positions, dtype=np.int32), [3, 4, 8, 9])
+    assert a.data == out[[3, 4, 8, 9]].tobytes()
+    assert b.data == probs[[3, 4, 8, 9]].tobytes()
     with pytest.raises(MalformedGenerateResponseError):
         _parse_sampler_topk(choice, [12, 13], 3)
     assert _parse_sampler_topk(choice, [12, 13], 0) == (None, None)

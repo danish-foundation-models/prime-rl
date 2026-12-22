@@ -18,11 +18,17 @@ attn = "flash_attention_2"
 batch_size = 128
 group_size = 16
 
+[orchestrator.concurrency]
+max_inflight = 128
+
 [orchestrator.train.sampling]
 max_completion_tokens = 128
 
-[[orchestrator.train.env]]
-id = "reverse-text"
+[[orchestrator.train.source]]
+name = "reverse-text"
+env.taskset.id = "reverse-text"
+env.agent.harness.id = "null"
+env.agent.runtime.type = "subprocess"
 
 [trainer.optim]
 lr = 3e-6
@@ -32,7 +38,7 @@ lr = 3e-6
 [inference]
 
 [orchestrator.renderer]
-name = "default"
+name = "prime-qwen3"
 
 [slurm]
 job_name = "prime-rl-rl-lumi"

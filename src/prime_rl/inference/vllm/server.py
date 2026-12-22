@@ -233,6 +233,13 @@ def server(config: InferenceConfig):
     parser = make_arg_parser(parser)
     args = parser.parse_args(args=[], namespace=namespace)
     assert args is not None
+    # Dict-valued options set on the namespace skip argparse type conversion. The
+    # engine converts profiler_config itself, but vLLM's /start_profile router
+    # asserts a ProfilerConfig instance on the API-server args.
+    if isinstance(getattr(args, "profiler_config", None), dict):
+        from vllm.config import ProfilerConfig
+
+        args.profiler_config = ProfilerConfig(**args.profiler_config)
     validate_parsed_serve_args(args)
 
     # Set the worker extension class based on the broadcast backend

@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Sequence
 from pathlib import Path
 
 from prime_rl.transports.batch.base import BatchReceiver, BatchSender
@@ -26,7 +27,7 @@ class FileSystemBatchSender(BatchSender):
         await asyncio.to_thread(self._encode_and_write, micro_batch_grid, step_path)
         self.current_step += 1
 
-    async def send_encoded(self, buffers: list[bytes]) -> None:
+    async def send_encoded(self, buffers: Sequence[bytes | memoryview]) -> None:
         assert len(buffers) == self.data_world_size, "Number of buffers must match data world size"
         step_path = get_step_path(self.batch_dir, self.current_step)
         step_path.mkdir(parents=True, exist_ok=True)
@@ -36,7 +37,7 @@ class FileSystemBatchSender(BatchSender):
     def _encode_and_write(self, micro_batch_grid: list[list[MicroBatch]], step_path: Path) -> None:
         self._write([self.encoder.encode(micro_batch_list) for micro_batch_list in micro_batch_grid], step_path)
 
-    def _write(self, buffers: list[bytes], step_path: Path) -> None:
+    def _write(self, buffers: Sequence[bytes | memoryview], step_path: Path) -> None:
         for data_rank, buffer in enumerate(buffers):
             tmp_path = step_path / f"rank_{data_rank}.bin.tmp"
             with open(tmp_path, "wb") as f:

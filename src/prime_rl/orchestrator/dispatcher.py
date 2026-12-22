@@ -348,6 +348,13 @@ class Dispatcher:
             self.policy_pause_started = time.monotonic()
         self.policy_update_pending = True
 
+    def max_off_policy_for(self, env_name: str) -> int:
+        if self.train_envs is not None:
+            override = getattr(self.train_envs.get(env_name).config, "max_off_policy_steps", None)
+            if override is not None:
+                return override
+        return self.max_off_policy_steps
+
     async def on_version_pending(self, step: int) -> None:
         """Drop train groups past ``max_off_policy_steps``: a group dispatched at
         v{k} ships at earliest in the batch currently collecting, at staleness
@@ -370,13 +377,13 @@ class Dispatcher:
 
         if self.train_envs is None or self.progress is None:
             return
-        min_version = min_fresh_version(self.progress.step, self.max_off_policy_steps)
         stale_groups = [
             gid
             for gid, group in self.groups.items()
             if group.kind == "train"
             and self.train_envs.get(group.env_name).generation_source.uses_live_policy
-            and group.policy_version_at_start < min_version
+            and group.policy_version_at_start
+            < min_fresh_version(self.progress.step, self.max_off_policy_for(group.env_name))
         ]
         cancelled = 0
         for gid in stale_groups:
@@ -384,7 +391,7 @@ class Dispatcher:
 
         if cancelled:
             get_logger().warning(
-                f"Cancelled {cancelled} train episodes past max_off_policy_steps={self.max_off_policy_steps}. "
+                f"Cancelled {cancelled} train episodes past max_off_policy_steps (default={self.max_off_policy_steps}). "
                 "Consider increasing it to avoid this."
             )
 
@@ -624,18 +631,7 @@ class Dispatcher:
             )
             return
 
-        if not episode.traces and episode.ok:
-            episode.ok = False
-            episode.errors.append(vf.Error(type="EmptyEpisode", message="Episode returned with no traces"))
-
         for trace in episode.traces:
-            if not trace.has_error and trace.num_turns == 0:
-                # Empty trajectory: promote to an explicit error so the sink
-                # treats it like any other failure (``has_error`` reads ``ok``)
-                trace.errors.append(vf.Error(type="EmptyTrajectory", message="Trace returned with no trajectory steps"))
-                trace.ok = False
-                episode.ok = False
-                get_logger().warning(f"Empty trajectory in group {meta.group_id} ({meta.env_name})")
             if meta.kind == "train" and self.degenerate_turns is not None and not trace.has_error:
                 rule = self.degenerate_turns
                 turn = find_degenerate_turn(

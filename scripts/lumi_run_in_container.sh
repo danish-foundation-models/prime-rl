@@ -36,7 +36,7 @@ source "$PROJECT_DIR/scripts/lumi_runtime_env.sh"
 prime_rl_lumi_export_pythonpath "$PRIME_RL_METADATA_DIR" /workdir "$PROJECT_DIR"
 AITER_CACHE_DIR=$(prime_rl_lumi_aiter_cache_dir "$LUMI_ROOT" "$SIF")
 mkdir -p "$AITER_CACHE_DIR"
-PATH_VALUE=$PRIME_RL_METADATA_DIR/bin:/opt/venv/bin:/usr/local/bin:/usr/bin:/bin
+PATH_VALUE=$PRIME_RL_METADATA_DIR/bin:$PRIME_RL_BASE_BIN:/opt/venv/bin:/usr/local/bin:/usr/bin:/bin
 PASSTHROUGH_ENV=()
 for name in \
   HF_TOKEN HUGGING_FACE_HUB_TOKEN WANDB_API_KEY \

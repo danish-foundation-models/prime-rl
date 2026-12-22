@@ -390,3 +390,180 @@ def test_grpo_zero_truncated_reward_and_mask_runaway_turns():
     assert trace.nodes[sampled[2]].advantages == pytest.approx([2 / 3] * 3)
     assert trace.metrics["runaway/masked_turns"] == 2.0
     assert truncated.traces[0].reward == 1.0
+
+
+def test_grpo_loop_penalty_zeros_reward_without_unbalanced_negative_advantages():
+    from prime_rl.configs.algorithm import LoopPenaltyConfig
+
+    # Mixed group: looping winner gets reward zeroed -> balanced group-centered GRPO advantages,
+    # with runaway turns still zero-masked and NO raw negative turn-advantage injection.
+    looped = _build_episode(1.0, sampled_lengths=[2, 4, 3, 2], obs_lengths=[1, 1, 1])
+    trace = looped.traces[0]
+    sampled = [i for i, node in enumerate(trace.nodes) if node.sampled]
+    paraphrase = "".join(
+        f"Also I want to double-check item_{i:02d} — looks correct. Run the edits block now.\n" for i in range(60)
+    )
+    high_entropy = " ".join(f"step{i}={((i * 2654435761) % 999983):x}" for i in range(400))
+    trace.nodes[sampled[1]].message = vf.AssistantMessage(reasoning_content=paraphrase)
+    trace.nodes[sampled[2]].message = vf.AssistantMessage(reasoning_content=high_entropy)
+    trace.calls = [
+        vf.ModelCall(node=sampled[0], finish_reason="repetition"),
+        vf.ModelCall(node=sampled[1], finish_reason="length"),
+        vf.ModelCall(node=sampled[2], finish_reason="length"),
+        vf.ModelCall(node=sampled[3], finish_reason="stop"),
+    ]
+    clean_winner = _make_episode(1.0)
+    algo = GRPOAlgorithm(
+        GRPOAlgoConfig(
+            mask_runaway_turns=True,
+            loop_penalty=LoopPenaltyConfig(zlib_threshold=0.10),
+        ),
+        clients=None,
+    )
+    asyncio.run(algo.score_group([looped, clean_winner]))
+
+    # Shaped rewards: [0.0, 1.0], mean 0.5 -> advantages [-0.5, +0.5]; runaway turns 0,1,2 masked.
+    assert trace.nodes[sampled[0]].advantages == [0.0] * 2
+    assert trace.nodes[sampled[1]].advantages == [0.0] * 4
+    assert trace.nodes[sampled[2]].advantages == [0.0] * 3
+    assert trace.nodes[sampled[3]].advantages == pytest.approx([-0.5] * 2)
+    assert _scalar(clean_winner) == pytest.approx(0.5)
+    assert trace.metrics["loop/detected_turns"] == 2.0
+    assert trace.metrics["loop/penalized_turns"] == 0.0
+    assert trace.metrics["loop/zeroed_reward"] == 1.0
+    assert trace.metrics["loop/zlib_detected_turns"] == 1.0
+    assert trace.metrics["runaway/masked_turns"] == 3.0
+    assert trace.reward == 1.0
+
+    # All-failed group: ZERO unbalanced negative-only gradients (every token advantage == 0.0).
+    looped_fail = _build_episode(0.0, sampled_lengths=[2, 2], obs_lengths=[1])
+    lf_trace = looped_fail.traces[0]
+    lf_sampled = [i for i, node in enumerate(lf_trace.nodes) if node.sampled]
+    lf_trace.calls = [
+        vf.ModelCall(node=lf_sampled[0], finish_reason="repetition"),
+        vf.ModelCall(node=lf_sampled[1], finish_reason="stop"),
+    ]
+    asyncio.run(algo.score_group([looped_fail, _make_episode(0.0)]))
+    assert lf_trace.nodes[lf_sampled[0]].advantages == [0.0] * 2
+    assert lf_trace.nodes[lf_sampled[1]].advantages == [0.0] * 2
+
+
+def test_grpo_loop_penalty_explicit_turn_advantage_compat():
+    from prime_rl.configs.algorithm import LoopPenaltyConfig
+
+    looped = _build_episode(1.0, sampled_lengths=[2, 4, 3, 2], obs_lengths=[1, 1, 1])
+    trace = looped.traces[0]
+    sampled = [i for i, node in enumerate(trace.nodes) if node.sampled]
+    paraphrase = "".join(
+        f"Also I want to double-check item_{i:02d} — looks correct. Run the edits block now.\n" for i in range(60)
+    )
+    high_entropy = " ".join(f"step{i}={((i * 2654435761) % 999983):x}" for i in range(400))
+    trace.nodes[sampled[1]].message = vf.AssistantMessage(reasoning_content=paraphrase)
+    trace.nodes[sampled[2]].message = vf.AssistantMessage(reasoning_content=high_entropy)
+    trace.calls = [
+        vf.ModelCall(node=sampled[0], finish_reason="repetition"),
+        vf.ModelCall(node=sampled[1], finish_reason="length"),
+        vf.ModelCall(node=sampled[2], finish_reason="length"),
+        vf.ModelCall(node=sampled[3], finish_reason="stop"),
+    ]
+    group = [looped, _make_episode(0.0)]
+    algo = GRPOAlgorithm(
+        GRPOAlgoConfig(
+            mask_runaway_turns=True,
+            loop_penalty=LoopPenaltyConfig(
+                zero_reward=False, turn_advantage=-0.25, reward_penalty=0.2, zlib_threshold=0.10
+            ),
+        ),
+        clients=None,
+    )
+    asyncio.run(algo.score_group(group))
+
+    # Episode reward deducted by 0.2 -> shaped rewards [0.8, 0.0], mean 0.4, advantages [+0.4, -0.4].
+    assert trace.nodes[sampled[0]].advantages == pytest.approx([-0.25] * 2)
+    assert trace.nodes[sampled[1]].advantages == pytest.approx([-0.25] * 4)
+    assert trace.nodes[sampled[2]].advantages == [0.0] * 3
+    assert trace.nodes[sampled[3]].advantages == pytest.approx([0.4] * 2)
+    assert trace.metrics["loop/penalized_turns"] == 2.0
+    assert trace.metrics["loop/zlib_detected_turns"] == 1.0
+    assert trace.metrics["runaway/masked_turns"] == 1.0
+    assert trace.reward == 1.0
+
+
+def test_grpo_length_weighted_baseline():
+    short_win = _build_episode(1.0, sampled_lengths=[2], obs_lengths=[])
+    long_fail = _build_episode(0.0, sampled_lengths=[6], obs_lengths=[])
+    algo = GRPOAlgorithm(GRPOAlgoConfig(length_weighted_baseline=True), clients=None)
+    asyncio.run(algo.score_group([short_win, long_fail]))
+    # b = (2*1.0 + 6*0.0) / (2 + 6) = 0.25 -> adv = [+0.75, -0.25], token-weighted sum = 2*0.75 + 6*(-0.25) = 0.
+    assert _scalar(short_win) == pytest.approx(0.75)
+    assert _scalar(long_fail) == pytest.approx(-0.25)
+
+
+def test_behavior_unverified_final_edit_opt_in():
+    from prime_rl.orchestrator.algo.behavior import detect_behavior
+
+    trace = _build_episode(1.0, sampled_lengths=[2, 2], obs_lengths=[1]).traces[0]
+    sampled = [i for i, node in enumerate(trace.nodes) if node.sampled]
+    trace.nodes[sampled[0]].message = vf.AssistantMessage(
+        tool_calls=[{"id": "c1", "name": "edit", "arguments": '{"path":"a.py"}'}]
+    )
+    trace.nodes[sampled[1]].message = vf.AssistantMessage(content="Done.")
+    trace.stop_condition = "agent_completed"
+    trace.calls = [
+        vf.ModelCall(node=sampled[0], finish_reason="tool_calls"),
+        vf.ModelCall(node=sampled[1], finish_reason="stop"),
+    ]
+    # Opt-in: off by default
+    assert not detect_behavior(trace).penalize
+    assert detect_behavior(trace, check_unverified_final_edit=True).unverified_final_edit
+
+    # Running a bash check after edit clears the flag
+    trace2 = _build_episode(1.0, sampled_lengths=[2, 2, 2], obs_lengths=[1, 1]).traces[0]
+    s2 = [i for i, node in enumerate(trace2.nodes) if node.sampled]
+    trace2.nodes[s2[0]].message = vf.AssistantMessage(
+        tool_calls=[{"id": "c1", "name": "edit", "arguments": '{"path":"a.py"}'}]
+    )
+    trace2.nodes[s2[1]].message = vf.AssistantMessage(
+        tool_calls=[{"id": "c2", "name": "bash", "arguments": '{"command":"pytest"}'}]
+    )
+    trace2.nodes[s2[2]].message = vf.AssistantMessage(content="Tests pass.")
+    trace2.stop_condition = "agent_completed"
+    trace2.calls = [
+        vf.ModelCall(node=s2[0], finish_reason="tool_calls"),
+        vf.ModelCall(node=s2[1], finish_reason="tool_calls"),
+        vf.ModelCall(node=s2[2], finish_reason="stop"),
+    ]
+    assert not detect_behavior(trace2, check_unverified_final_edit=True).unverified_final_edit
+
+
+def test_per_source_max_off_policy_steps_override():
+    from types import SimpleNamespace
+
+    from prime_rl.configs.orchestrator import TrainSourceConfig
+    from prime_rl.orchestrator.dispatcher import Dispatcher
+
+    slow_cfg = TrainSourceConfig(name="swe-slow", max_off_policy_steps=16, env={"taskset": {"id": "scaleswe"}})
+    fast_cfg = TrainSourceConfig(name="math-fast", env={"taskset": {"id": "i3-math"}})
+
+    class _FakeTrainEnvs(dict):
+        def __iter__(self):
+            return iter(self.values())
+
+    envs = _FakeTrainEnvs({"swe-slow": SimpleNamespace(config=slow_cfg), "math-fast": SimpleNamespace(config=fast_cfg)})
+    dispatcher = Dispatcher(
+        train_envs=envs,
+        eval_envs=None,
+        train_source=None,
+        eval_source=None,
+        policy_clients=None,
+        policy=None,
+        progress=None,
+        initial_max_inflight=8,
+        max_inflight_ceiling=8,
+        tasks_per_minute=None,
+        max_off_policy_steps=10,
+        run_id="r",
+        run_name="r",
+    )
+    assert dispatcher.max_off_policy_for("swe-slow") == 16
+    assert dispatcher.max_off_policy_for("math-fast") == 10

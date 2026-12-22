@@ -6,15 +6,18 @@ PROJECT_DIR=${PROJECT_DIR:-$(cd -- "$SCRIPT_DIR/.." && pwd -P)}
 LUMI_ROOT=${LUMI_ROOT:-/scratch/project_465002751/rasmus}
 SIF=${SIF:-/scratch/project_465002751/shared/sif/lumi-posttrain-u24r72-t213-vllm028.sif}
 PRIME_RL_CACHE_DIR=${PRIME_RL_CACHE_DIR:-$LUMI_ROOT/.cache/prime-rl}
-# The UCloud client is released packages, not sibling checkouts: verifiers-ucloud
-# pins the verifiers fork and the sandbox SDK it was tested with; installing with
-# --no-deps lists all three. Git pins are the release tags' commits:
-# verifiers v0.3.1.post1 and verifiers-ucloud v0.3.7.
+# The UCloud client is pinned here with --no-deps.
+# - $LUMI_ROOT/tmp/munin2_1_deps/verifiers carries rlrs/verifiers@4b37903a5 + pin
+#   `openai>=2.46.0,<3` in PEP 723 chat/browser scripts so open-network `uv run` never
+#   pulls openai>=3 (which switched to httpx2.Timeout).
+# - rlrs/verifiers-ucloud@v0.3.9 (869ee421) exposes `resource_class = "shared" | "dedicated"`,
+#   paired with ucloud-sandboxes-sdk@584eb4f30573 (v0.5.2 + retry transient transport errors
+#   on create_sandbox_group, send request timeout header, and expose group_id on SandboxGroupError).
 LUMI_RUNTIME_PACKAGES=(
   "$PROJECT_DIR/packages/prime-rl-configs"
   "$PROJECT_DIR/deps/renderers"
-  "verifiers @ git+https://github.com/rlrs/verifiers@29ea1a32f22cc5eda385579573a1d890f9c3e49c"
-  "verifiers-ucloud @ git+https://github.com/rlrs/verifiers-ucloud@966927c95e9df8108b1af32cd90fb376e1c751f2"
+  "$LUMI_ROOT/tmp/munin2_1_deps/verifiers"
+  "git+https://github.com/rlrs/verifiers-ucloud@869ee42119ab013fc2864deaf6a13a4cd8037c07"
   "mcp==2.0.0"
   "httpcore2==2.12.0"
   "httpx2==2.12.0"
@@ -24,7 +27,7 @@ LUMI_RUNTIME_PACKAGES=(
   "prime-traces==0.0.3"
   "pyzstd==0.19.1"
   "backports-zstd==1.7.0"
-  "https://github.com/rlrs/ucloud-sandboxes-sdk/releases/download/v0.4.39/ucloud_sandboxes_sdk-0.4.39-py3-none-any.whl"
+  "git+https://github.com/rlrs/ucloud-sandboxes-sdk@584eb4f30573575ec2f6203ee752ce108ab03d7b"
 )
 
 # Third-party packages the SIF lacks. They change rarely, so they live in one
@@ -35,6 +38,7 @@ LUMI_BASE_PACKAGES=(
   "bashlex==0.18"
   "dataclasses-json==0.6.7"
   "docker==7.2.0"
+  "emoji==2.14.1"
   "harbor==0.14.0"
   "marshmallow==3.26.2"
   "modelexpress==0.3.0"
@@ -48,6 +52,7 @@ LUMI_BASE_PACKAGES=(
   "PyGithub==2.9.1"
   "PyNaCl==1.6.2"
   "swe-rex==1.4.0"
+  "syllapy==0.7.2"
   "typing-inspect==0.9.0"
   "unidiff==0.7.5"
   "vllm-router @ https://github.com/PrimeIntellect-ai/router/releases/download/v0.2.0/vllm_router-0.2.0-cp38-abi3-manylinux_2_28_x86_64.whl"
@@ -69,7 +74,9 @@ runtime_hash=$(
   {
     sha256sum \
       "$PROJECT_DIR/pyproject.toml" \
-      "$PROJECT_DIR/scripts/lumi_prepare_runtime.sh"
+      "$PROJECT_DIR/scripts/lumi_prepare_runtime.sh" \
+      "$LUMI_ROOT/tmp/munin2_1_deps/verifiers/verifiers/v1/harnesses/utils/launch.py" \
+      "$LUMI_ROOT/tmp/munin2_1_deps/verifiers-ucloud/src/verifiers_ucloud/runtime.py"
     printf '%s\n' "$sif_identity"
   } | sha256sum | cut -c1-12
 )

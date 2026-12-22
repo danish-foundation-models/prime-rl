@@ -307,6 +307,10 @@ class TrainSourceConfig(EnvConfig):
     """Rollouts generated per example for GRPO group-relative advantages.
     Inherits from ``orchestrator.group_size`` when unset."""
 
+    max_off_policy_steps: int | None = Field(None, ge=0)
+    """Optional per-source off-policy step budget overriding ``orchestrator.max_off_policy_steps``
+    (e.g. higher tolerance for long-horizon multi-compaction SWE/greenfield sources)."""
+
     algo: AlgoConfig | None = None
     """Training algorithm for this env. Inherits from the top-level
     ``orchestrator.algo`` when unset; set ``type`` (and its params) to give
@@ -510,6 +514,11 @@ class ConcurrencyConfig(BaseConfig):
     scheduler_inventory_factor: float = Field(2.0, ge=1, allow_inf_nan=False)
     """Target unfinished episode reservations per active slot, allowing group tails."""
 
+    scheduler_refill_groups: int = Field(0, ge=0)
+    """Prioritize coverage of the next batch, aiming for at least this many usable
+    groups per category within the lookahead window. Zero keeps proportional admission.
+    Batch composition limits are unchanged."""
+
     rebalance_on_resume: bool = False
     """Resume a checkpoint whose category targets or source weights differ from this config.
     The scheduler keeps its learned durations and yields and restarts its served counts and
@@ -548,8 +557,17 @@ class ConcurrencyConfig(BaseConfig):
     kv_usage_grow: float = Field(0.6, gt=0, lt=0.8)
     """The cap grows only while every decode engine's KV usage is below this. Keep it below the 0.8 soft-trim threshold; 0.7 matches the level a trim resizes to."""
 
+    scale_isolated_preemptions: bool = False
+    """Scale the cap cut to a single replica for an isolated preemption on an otherwise lightly loaded fleet."""
+
+    target_running_per_engine: int | None = Field(None, ge=1)
+    """Accelerate the normal growth below this mean number of running requests per decode engine.
+    Requires a bounded pool, sustained spare KV, healthy train outcomes and no queues."""
+
     @model_validator(mode="after")
     def validate_bounds(self):
+        if self.target_running_per_engine is not None and self.max_inflight is None:
+            raise ValueError("target_running_per_engine requires a finite max_inflight")
         if not self.scheduler_min_oversampling <= self.scheduler_oversampling <= self.scheduler_max_oversampling:
             raise ValueError(
                 "Require scheduler_min_oversampling <= scheduler_oversampling <= scheduler_max_oversampling"
@@ -559,6 +577,8 @@ class ConcurrencyConfig(BaseConfig):
                 raise ValueError("category_targets requires throughput_balancing")
             if any(not (0 < weight < float("inf")) for weight in self.category_targets.values()):
                 raise ValueError("category_targets must have finite positive weights")
+        elif self.scheduler_refill_groups:
+            raise ValueError("scheduler_refill_groups requires category_targets")
         if self.throughput_balancing and self.lookahead_batches is None:
             raise ValueError("throughput_balancing requires lookahead_batches for bounded ready inventory")
         if self.max_inflight is not None:
@@ -686,6 +706,9 @@ class OrchestratorConfig(BaseConfig):
     env_server_base_port: int = Field(5000, ge=1, le=65535)
     """First port of the env-server port range: the source at position ``i`` (train, then eval) is served at ``tcp://127.0.0.1:<base + i>``. Sources with an explicit ``serve.address`` keep it instead, without shifting the other sources' ports (indices stay positional). Give concurrent runs on one host distinct bases (e.g. one per multi-run orchestrator)."""
 
+    env_server_hosts: list[str] | None = None
+    """Optional list of hostnames to shard launcher-managed env servers across in ``env_sources`` order (index ``i`` -> ``env_server_hosts[i % len(env_server_hosts)]``). When unset, defaults to ``127.0.0.1`` (co-located with the orchestrator)."""
+
     batch_size: int | None = Field(None, ge=1)
     """Samples to train on per step (rollout-based batching). Set this OR ``token_batch_size``."""
 
@@ -715,6 +738,23 @@ class OrchestratorConfig(BaseConfig):
 
     max_off_policy_steps: int = Field(8, ge=0)
     """Maximum staleness of a trained rollout: the version a batch trains on (v{step-1}) minus the oldest version that generated the rollout (a rollout can span several weight updates), queue time included. Episodes past the bound are dropped, in-flight and queued; a group shares one dispatch version, so its episodes age out together. Higher values yield better throughput at the cost of off-policy noise."""
+
+    infra_error_window: int = Field(400, ge=1)
+    """Number of recent train rollout attempts (episodes + dispatch failures) in the rolling infra-error window."""
+
+    max_infra_error_rate: float | None = Field(None, gt=0.0, le=1.0)
+    """Abort the run if the fraction of infra errors (``infra_error_types`` or dispatch failures) over the last ``infra_error_window`` train attempts reaches this threshold. None disables the circuit breaker."""
+
+    infra_error_types: list[str] = Field(
+        default_factory=lambda: ["SandboxError", "RelayApiError", "SandboxNodeLost"]
+    )
+    """Verifier error types counted as infrastructure failures by the rolling infra-error circuit breaker."""
+
+    max_step_stall_seconds: float | None = Field(None, gt=0.0)
+    """Abort the run if no training step completes within this many seconds. None disables the step-stall watchdog."""
+
+    max_first_step_stall_seconds: float | None = Field(None, gt=0.0)
+    """Optional override for ``max_step_stall_seconds`` before the first training step of the run completes (e.g. to allow cold startup and step-0 evals). Defaults to ``max_step_stall_seconds`` when unset."""
 
     heartbeat: HeartbeatConfig | None = None
     """BetterStack heartbeat configuration for monitoring training progress."""
@@ -936,12 +976,14 @@ class OrchestratorConfig(BaseConfig):
     def env_addresses(self) -> dict[tuple[str, str], str]:
         """Where each source's env server lives, keyed by ``(split, resolved_name)``:
         the source's own ``serve.address`` when set (an externally managed server), else
-        ``tcp://127.0.0.1:<port>`` with ports from ``env_server_base_port`` in
-        ``env_sources`` order. The launcher binds env servers at exactly these addresses
-        and the orchestrator connects to them, so both sides agree from the config
-        alone."""
+        ``tcp://<host>:<port>`` with ports from ``env_server_base_port`` in
+        ``env_sources`` order and ``host`` taken round-robin from ``env_server_hosts``
+        (or ``127.0.0.1`` when unset). The launcher binds env servers at exactly these
+        addresses and the orchestrator connects to them, so both sides agree from the
+        config alone."""
+        hosts = self.env_server_hosts
         return {
             (split, source.resolved_name): source.serve.address
-            or f"tcp://127.0.0.1:{self.env_server_base_port + index}"
+            or f"tcp://{hosts[index % len(hosts)] if hosts else '127.0.0.1'}:{self.env_server_base_port + index}"
             for index, (split, source) in enumerate(self.env_sources)
         }

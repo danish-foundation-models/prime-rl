@@ -85,6 +85,20 @@ def set_default_executor(max_workers: int = 64) -> None:
     asyncio.get_event_loop().set_default_executor(ThreadPoolExecutor(max_workers=max_workers))
 
 
+def get_process_rss_gib() -> float:
+    """Return this process's current resident set size (VmRSS) in GiB."""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) / (1024.0 * 1024.0)
+    except OSError:
+        pass
+    return 0.0
+
+
 def trim_process_memory() -> None:
     """Return freed heap pages to the OS on glibc systems."""
     gc.collect()

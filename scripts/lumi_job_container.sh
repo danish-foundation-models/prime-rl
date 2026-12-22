@@ -25,6 +25,7 @@ fi
 exec singularity exec \
     "${binds[@]}" \
     --home "$LUMI_ROOT/.home" --pwd "$PROJECT_DIR" \
-    --env "PATH=$PRIME_RL_METADATA_DIR/bin:/opt/venv/bin:/usr/local/bin:/usr/bin:/bin" \
+    --env "AITER_JIT_DIR=$AITER_JIT_DIR" --env "AITER_ROOT_DIR=$AITER_ROOT_DIR" \
+    --env "PATH=$PRIME_RL_METADATA_DIR/bin:$PRIME_RL_BASE_BIN:/opt/venv/bin:/usr/local/bin:/usr/bin:/bin" \
     --env "PYTHONPATH=$PYTHONPATH" "$SIF" \
     "$LUMI_ROOT/bin/uv" run --no-project "$@"

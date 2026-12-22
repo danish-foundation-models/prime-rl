@@ -29,6 +29,11 @@ plugins:
   - type: decode-filter
 {%- for scorer in ((router.prefill_scorers.keys() | list) + (router.decode_scorers.keys() | list)) | unique %}
   - type: {{ scorer }}
+{%- if scorer == 'active-request-scorer' %}
+    {# The pinned EPP otherwise scores every non-idle endpoint zero. -#}
+    parameters:
+      maxBusyScore: 1.0
+{%- endif %}
 {%- endfor %}
   - type: max-score-picker
 schedulingProfiles:

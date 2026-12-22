@@ -7,6 +7,7 @@ from jaxtyping import Bool, Float, Int
 from torch import Tensor
 
 from prime_rl.configs.trainer import FakeDataLoaderConfig
+from prime_rl.trainer.batch import decode_sampler_topk
 from prime_rl.trainer.world import get_world
 from prime_rl.transports.batch import (
     BatchReceiver,
@@ -234,6 +235,7 @@ class DataLoader:
             padded = np.full((len(counts), max_mask_size), -1, dtype=np.int32)
             padded[np.arange(max_mask_size)[None, :] < counts[:, None]] = ids
             sampling_mask = torch.from_numpy(padded).unsqueeze(0)
+        sampler_ids, sampler_logps = decode_sampler_topk(micro_batch)
         return TensorMicroBatch(
             input_ids=torch.tensor(micro_batch.input_ids, dtype=torch.long).unsqueeze(0),
             position_ids=torch.tensor(micro_batch.position_ids, dtype=torch.long).unsqueeze(0),
@@ -257,18 +259,8 @@ class DataLoader:
             else None,
             routed_experts=routed_experts,
             sampling_mask=sampling_mask,
-            sampler_topk_ids=torch.frombuffer(bytearray(micro_batch.sampler_topk_ids.data), dtype=torch.int32)
-            .reshape(micro_batch.sampler_topk_ids.shape)
-            .unsqueeze(0)
-            if micro_batch.sampler_topk_ids is not None
-            else None,
-            sampler_topk_logprobs=torch.frombuffer(
-                bytearray(micro_batch.sampler_topk_logprobs.data), dtype=torch.float32
-            )
-            .reshape(micro_batch.sampler_topk_logprobs.shape)
-            .unsqueeze(0)
-            if micro_batch.sampler_topk_logprobs is not None
-            else None,
+            sampler_topk_ids=torch.from_numpy(sampler_ids).unsqueeze(0) if sampler_ids is not None else None,
+            sampler_topk_logprobs=torch.from_numpy(sampler_logps).unsqueeze(0) if sampler_logps is not None else None,
             rl_weights=torch.tensor(micro_batch.rl_weights, dtype=torch.float).unsqueeze(0)
             if micro_batch.rl_weights is not None
             else None,

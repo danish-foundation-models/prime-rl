@@ -5,7 +5,9 @@ from prime_rl.utils.pathing import (
     create_attempt_dirs,
     get_batch_dir,
     get_broadcast_dir,
+    get_resume_ready_path,
     get_step_path,
+    resolve_rl_resume_step,
     validate_run_dir,
 )
 
@@ -100,6 +102,51 @@ def test_clean_outside_output_dir_raises(tmp_path):
     with pytest.raises(ValueError, match="remain under output_dir"):
         validate_run_dir(escaped, output_dir=tmp_path / "outputs", resuming=False, clean=True)
     assert escaped.exists()
+
+
+def test_rl_resume_pins_last_published_pair_and_rejects_exhausted_run(tmp_path):
+    trainer = tmp_path / "weights"
+    orch = tmp_path / "control"
+
+    def resolve(step=None, external=None, max_steps=200):
+        return resolve_rl_resume_step(trainer, orch, step=step, external=external, max_steps=max_steps)
+
+    (trainer / "step_15.tmp").mkdir(parents=True)
+    (trainer / "step_15").touch()
+    (orch / "step_013").mkdir(parents=True)
+    assert resolve() is None
+    for root, name in [(trainer, "trainer/.metadata"), (orch, "orchestrator/progress.pt")]:
+        marker = root / "step_9" / name
+        marker.parent.mkdir(parents=True)
+        marker.write_bytes(b"published")
+    (orch / "step_12/orchestrator").mkdir(parents=True)
+    (orch / "step_12/orchestrator/progress.pt").write_bytes(b"published")
+    (trainer / "step_12/trainer").mkdir(parents=True)
+    (trainer / "step_12/trainer/.metadata").touch()
+    assert resolve() == resolve(step=9) == 9
+    with pytest.raises(FileNotFoundError, match="Incomplete RL checkpoint"):
+        resolve(step=12)
+    with pytest.raises(ValueError, match="No updates remain"):
+        resolve(max_steps=9)
+    with pytest.raises(FileNotFoundError, match="progress.pt"):
+        resolve(step=9, external=trainer / "step_9")
+    (trainer / "step_9/orchestrator").mkdir()
+    (trainer / "step_9/orchestrator/progress.pt").write_bytes(b"published")
+    assert resolve(step=9, external=trainer / "step_9") == 9
+
+
+def test_resume_rendezvous_is_scoped_to_slurm_attempt_and_step(tmp_path, monkeypatch):
+    monkeypatch.setenv("SLURM_JOB_ID", "123")
+    monkeypatch.delenv("SLURM_RESTART_COUNT", raising=False)
+    monkeypatch.delenv("PRIME_RL_OVERLAP_RESUME", raising=False)
+    assert get_resume_ready_path(tmp_path, 9) is None
+    monkeypatch.setenv("PRIME_RL_OVERLAP_RESUME", "1")
+    assert get_resume_ready_path(tmp_path, None) is None
+    path = get_resume_ready_path(tmp_path, 9)
+    assert path.parent == get_broadcast_dir(tmp_path)
+    assert get_resume_ready_path(tmp_path, 6) != path
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "1")
+    assert get_resume_ready_path(tmp_path, 9) != path
 
 
 def test_clean_future_steps_rebuilds_resume_broadcast(tmp_path):

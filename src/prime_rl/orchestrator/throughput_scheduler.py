@@ -45,6 +45,7 @@ class ThroughputScheduler:
         max_oversampling: float = 16.0,
         acceptance_floor: float = 0.05,
         inventory_factor: float = 2.0,
+        refill_groups: int = 0,
         rebalance_on_resume: bool = False,
     ):
         self.sources = {name: (family, weight, group) for name, family, weight, group in sources}
@@ -74,6 +75,10 @@ class ThroughputScheduler:
         self.max_oversampling = max_oversampling
         self.acceptance_floor = acceptance_floor
         self.inventory_factor = inventory_factor
+        if refill_groups < 0 or (refill_groups and not self.category_targets):
+            raise ValueError("Refill requires a nonnegative group count and explicit categories")
+        self.refill_groups = refill_groups
+        self.refill_demand: dict[str, float] = {}
         self.rebalance_on_resume = rebalance_on_resume
         self.round_robin_credit = dict.fromkeys(self.sources, 0.0)
         self.startup_dispatched = 0
@@ -87,6 +92,8 @@ class ThroughputScheduler:
                 raise ValueError("Category balance requires positive batch size, tolerance and surplus")
             if any(not math.isfinite(w) or w <= 0 for w in self.category_targets.values()):
                 raise ValueError("Category targets must be finite and positive")
+            if not all(self.family_weights.values()):
+                raise ValueError("Each target category needs a positive-weight training source")
             target_total = sum(self.category_targets.values())
             self.category_targets = {f: w / target_total for f, w in self.category_targets.items()}
             self.weights = {
@@ -135,6 +142,7 @@ class ThroughputScheduler:
         *,
         buffered_tokens: int = 0,
         token_limit: int | None = None,
+        available: set[str] | None = None,
     ) -> set[str]:
         self.last_block = "none"
         if not self.category_targets and sum(ready.values()) >= self.window:
@@ -156,6 +164,7 @@ class ThroughputScheduler:
             name
             for name, weight in self.weights.items()
             if weight > 0
+            and (available is None or name in available)
             and (
                 not self.category_targets
                 or self.family_served[self.families[name]]
@@ -180,8 +189,18 @@ class ThroughputScheduler:
             self.last_block = "source_group_budget"
             return set()
         eligible_scopes = {self.scopes[n] for n in candidates}
+        # A rare category can wait dozens of admissions for its next turn in
+        # proportional round-robin. Refill before that category holds up a
+        # whole batch. Count unretired groups once, including partial groups.
+        refill = {
+            scope: self.refill_demand[scope] - outstanding_groups[scope]
+            for scope in eligible_scopes
+            if self.refill_demand.get(scope, 0) > outstanding_groups[scope] + 1e-9
+        }
         # Initial occupancy is proportional to duration * generation demand.
-        if self.startup_dispatched < capacity:
+        if refill:
+            scheduling_weights = refill
+        elif self.startup_dispatched < capacity:
             scheduling_weights = {
                 scope: self.scope_duration[scope] * self.scope_demand[scope] for scope in eligible_scopes
             }
@@ -236,6 +255,15 @@ class ThroughputScheduler:
             self.max_oversampling, max(self.oversampling, self.inventory_factor * capacity / nominal_episodes - 1)
         )
         budgets = allocate_group_budgets(demand, duration, mean, self.min_oversampling, self.max_oversampling)
+        if self.refill_groups:
+            # Cover the next batch, with a minimum reserve for categories
+            # so small that one slow or rejected group can stall the batch.
+            for scope, target in targets.items():
+                window = self.window * self.family_weights[scope] / self.scope_group_sizes[scope]
+                goal = min(window, max(target, self.refill_groups))
+                needed = max(0.0, goal - accepted[scope]) / acceptance[scope]
+                self.refill_demand[scope] = min(needed, demand[scope] * (1 + self.max_oversampling))
+                budgets[scope] = max(budgets[scope], self.refill_demand[scope])
         weights = {
             scope: (self.target_mix * target + (1 - self.target_mix) * max(0, target - accepted[scope]))
             / acceptance[scope]
@@ -416,6 +444,8 @@ class ThroughputScheduler:
             result[f"scheduler/target_share/{family}"] = weight
             result[f"scheduler/debt/{family}"] = self.total_served * weight - self.family_served[family]
         for scope in self.scope_round_robin_credit:
+            if self.refill_groups:
+                result[f"scheduler/refill_demand/{scope}"] = self.refill_demand.get(scope, 0)
             result[f"scheduler/group_budget/{scope}"] = self.last_group_budgets.get(scope, 0)
             result[f"scheduler/launch_share/{scope}"] = self.last_scheduling_weights.get(scope, 0)
         for name in self.sources:

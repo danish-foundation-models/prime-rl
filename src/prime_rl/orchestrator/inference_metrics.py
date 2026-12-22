@@ -18,6 +18,24 @@ POLL_INTERVAL = 5.0
 FETCH_TIMEOUT = 5.0
 METRIC_PREFIX = "vllm:"
 CACHE_CONFIG_FAMILY = "vllm:cache_config_info"
+PROMPT_SOURCES = ("local_compute", "local_cache_hit", "external_kv_transfer")
+# Include both the TYPE metadata and samples. Prometheus clients may expose
+# counters with or without the _total suffix. Label parsing stays with the
+# Prometheus parser, including multi-engine and waiting-by-reason series.
+LOAD_METRIC_PREFIXES = tuple(
+    prefix + name
+    for prefix in ("# TYPE vllm:", "vllm:")
+    for name in (
+        "cache_config_info",
+        "kv_cache_usage_perc",
+        "num_requests_running",
+        "num_requests_waiting",
+        "num_preemptions",
+        "prefix_cache_queries",
+        "prefix_cache_hits",
+        "prompt_tokens_by_source",
+    )
+)
 PD_ROLES = {"prefill", "decode"}
 QUANTILES = {"p50": 0.5, "p90": 0.9, "p99": 0.99}
 AGGREGATIONS = {"min": min, "max": max, "sum": sum, "mean": mean, "median": median}
@@ -53,6 +71,7 @@ class EngineSnapshot:
     histograms: dict[str, HistogramSnapshot] = field(default_factory=dict)
     cache_config: dict[str, str] = field(default_factory=dict)
     """Labels of ``vllm:cache_config_info`` (e.g. ``num_gpu_blocks``, ``block_size``)."""
+    prompt_tokens_by_source: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -85,8 +104,12 @@ class EngineSample:
         return (self.endpoint.key, self.engine_label)
 
 
-def parse_prometheus_text(text: str) -> dict[str, EngineSnapshot]:
+def parse_prometheus_text(text: str, *, load_only: bool = False) -> dict[str, EngineSnapshot]:
     """Parse a vLLM Prometheus exposition into one snapshot per engine label."""
+    if load_only:
+        # On large deployments parsing every histogram on the asyncio thread
+        # stalls rollout dispatch, even with inference logging disabled.
+        text = "\n".join(line for line in text.splitlines() if line.lstrip().startswith(LOAD_METRIC_PREFIXES))
     engines: dict[str, EngineSnapshot] = {}
     for family in text_string_to_metric_families(text):
         if not family.name.startswith(METRIC_PREFIX) or family.type not in ("counter", "gauge", "histogram"):
@@ -107,6 +130,10 @@ def parse_prometheus_text(text: str) -> dict[str, EngineSnapshot]:
                 engine.gauges[name] = engine.gauges.get(name, 0.0) + sample.value
             elif family.type == "counter":
                 engine.counters[name] = engine.counters.get(name, 0.0) + sample.value
+                if name in ("prompt_tokens_by_source", "prompt_tokens_by_source_total"):
+                    source = sample.labels.get("source", "")
+                    counts = engine.prompt_tokens_by_source
+                    counts[source] = counts.get(source, 0.0) + sample.value
             else:
                 histogram = engine.histograms.setdefault(family.name.removeprefix(METRIC_PREFIX), HistogramSnapshot())
                 if sample.name.endswith("_sum"):
@@ -274,6 +301,8 @@ class InferenceMetricsCollector:
     names.
     """
 
+    prompt_metric_keys = tuple(f"concurrency/prompt_fraction/{source}" for source in PROMPT_SOURCES)
+
     def __init__(
         self,
         admin_clients: list[AsyncClient],
@@ -283,6 +312,7 @@ class InferenceMetricsCollector:
     ):
         self.endpoints = build_metrics_endpoints(admin_clients, roles=roles)
         self.previous: dict[tuple[str, str], TimedSnapshot] = {}
+        self._prompt_tokens = dict.fromkeys(PROMPT_SOURCES, 0.0)
         self.max_model_len_by_endpoint: dict[str, int] = {}
         self.task: asyncio.Task | None = None
         self.has_pd_roles = {endpoint.role for endpoint in self.endpoints if endpoint.role is not None} == PD_ROLES
@@ -295,6 +325,8 @@ class InferenceMetricsCollector:
 
     async def start(self):
         async def poll_loop():
+            if self.previous:
+                await asyncio.sleep(POLL_INTERVAL)
             while True:
                 try:
                     await self.collect_and_log()
@@ -323,29 +355,54 @@ class InferenceMetricsCollector:
     async def collect_and_log(self):
         now = time.monotonic()
 
-        async def fetch(endpoint: MetricsEndpoint) -> str | None:
+        async def fetch(endpoint: MetricsEndpoint) -> dict[str, EngineSnapshot]:
             try:
                 response = await endpoint.client.get("/metrics", timeout=FETCH_TIMEOUT)
                 response.raise_for_status()
-                return response.text
+                # A truncated exposition from one engine must not discard
+                # pressure signals from the rest of the fleet.
+                return parse_prometheus_text(response.text, load_only=not self.log_metrics)
             except Exception as e:
                 get_logger().debug(f"Failed to fetch metrics from {endpoint.client.base_url}: {e!r}")
-                return None
+                return {}
 
         results = await asyncio.gather(*[fetch(endpoint) for endpoint in self.endpoints])
         samples = [
             EngineSample(endpoint=endpoint, engine_label=engine_label, timestamp=now, snapshot=snapshot)
-            for endpoint, text in zip(self.endpoints, results)
-            if text is not None
-            for engine_label, snapshot in sorted(parse_prometheus_text(text).items())
+            for endpoint, snapshots in zip(self.endpoints, results, strict=True)
+            for engine_label, snapshot in sorted(snapshots.items())
         ]
         if not samples:
+            if self.on_load is not None:
+                self.on_load([])
             return
 
         await asyncio.gather(*[self.fetch_max_model_len(endpoint) for endpoint in self.endpoints])
         metrics = self.build_metrics(samples) if self.log_metrics else {}
-        load_samples = [self.build_load_sample(sample) for sample in samples]
+        # A partial scrape can hide exactly the engine that is overloaded.
+        # Retain pressure signals, but never treat it as fleet-wide headroom.
+        complete = (
+            len({sample.endpoint.name for sample in samples}) == len(self.endpoints)
+            and self.previous.keys() <= {sample.key for sample in samples}
+            and all(
+                {"num_requests_running", "num_requests_waiting", "kv_cache_usage_perc"} <= sample.snapshot.gauges.keys()
+                for sample in samples
+            )
+        )
+        load_samples = [self.build_load_sample(sample, complete=complete) for sample in samples]
         for sample in samples:
+            previous = self.previous.get(sample.key)
+            if previous is not None:
+                # Count tokens, not the average of per-engine percentages. A
+                # local miss can still use a host or remote prefix. Skip the
+                # entire interval for this engine on a reset or partial series.
+                before = previous.snapshot.prompt_tokens_by_source
+                after = sample.snapshot.prompt_tokens_by_source
+                if before.keys() == after.keys() == self._prompt_tokens.keys() and all(
+                    after[k] >= before[k] for k in PROMPT_SOURCES
+                ):
+                    for k in PROMPT_SOURCES:
+                        self._prompt_tokens[k] += after[k] - before[k]
             self.previous[sample.key] = TimedSnapshot(timestamp=sample.timestamp, snapshot=sample.snapshot)
 
         if self.on_load is not None:
@@ -356,6 +413,17 @@ class InferenceMetricsCollector:
             # time, not the training step. Fans out to every registered monitor;
             # each monitor stamps its own timestamp.
             await monitors.log(metrics, step=None)
+
+    def drain_prompt_metrics(self) -> dict[str, float]:
+        """Report prompt sources since the last pipeline log, even with full scraping disabled."""
+        total = sum(self._prompt_tokens.values())
+        if not total:
+            return {}
+        counts = self._prompt_tokens
+        self._prompt_tokens = dict.fromkeys(PROMPT_SOURCES, 0.0)
+        return {
+            key: counts[source] / total for key, source in zip(self.prompt_metric_keys, PROMPT_SOURCES, strict=True)
+        }
 
     async def fetch_max_model_len(self, endpoint: MetricsEndpoint) -> None:
         """Cache the engine's max context length from ``/v1/models`` (set
@@ -373,7 +441,7 @@ class InferenceMetricsCollector:
         except Exception as e:
             get_logger().debug(f"Failed to fetch max_model_len from {endpoint.client.base_url}: {e!r}")
 
-    def build_load_sample(self, sample: EngineSample) -> EngineLoadSample:
+    def build_load_sample(self, sample: EngineSample, *, complete: bool = True) -> EngineLoadSample:
         """Raw per-engine load facts for the concurrency controller."""
         cache_config = sample.snapshot.cache_config
         kv_capacity_tokens: int | None = None
@@ -393,13 +461,13 @@ class InferenceMetricsCollector:
         prefix_deltas = {"queries": 0.0, "hits": 0.0}
         if previous is not None:
             for name in ("num_preemptions", "num_preemptions_total"):
-                if name in sample.snapshot.counters:
-                    delta = sample.snapshot.counters[name] - previous.snapshot.counters.get(name, 0.0)
+                if name in sample.snapshot.counters and name in previous.snapshot.counters:
+                    delta = sample.snapshot.counters[name] - previous.snapshot.counters[name]
                     preemptions_delta = max(preemptions_delta, int(delta))
             for kind in prefix_deltas:
                 for name in (f"prefix_cache_{kind}", f"prefix_cache_{kind}_total"):
-                    if name in sample.snapshot.counters:
-                        delta = sample.snapshot.counters[name] - previous.snapshot.counters.get(name, 0.0)
+                    if name in sample.snapshot.counters and name in previous.snapshot.counters:
+                        delta = sample.snapshot.counters[name] - previous.snapshot.counters[name]
                         prefix_deltas[kind] = max(prefix_deltas[kind], delta)
 
         return EngineLoadSample(
@@ -416,6 +484,7 @@ class InferenceMetricsCollector:
                 else None
             ),
             preemptions_delta=preemptions_delta,
+            fleet_complete=complete,
             prefix_cache_queries_delta=prefix_deltas["queries"],
             prefix_cache_hits_delta=prefix_deltas["hits"],
         )

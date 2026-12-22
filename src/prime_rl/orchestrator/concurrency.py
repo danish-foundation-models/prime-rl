@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
@@ -45,6 +46,15 @@ from prime_rl.utils.utils import format_num
 
 TURNOVER_GROWTH = 1.1
 """Cap growth per pipeline turnover while the engines are clear and the cap binds."""
+
+MAX_TURNOVER_GROWTH = 2.0
+"""Upper bound for opt-in acceleration when running requests are well below target."""
+
+HEADROOM_POLLS = 3
+"""Consecutive healthy fleet polls required for faster growth."""
+
+SANDBOX_RECOVERY_WITH_HEADROOM = 1.5
+"""Recover a sandbox ceiling independently of the faster engine ramp, only after cooldown."""
 
 BINDING_FRACTION = 0.9
 """The cap counts as binding when inflight reaches this fraction of it."""
@@ -104,6 +114,30 @@ GROWTH_GATE_TTL_S = 15.0
 metrics path stalls (an API server too loaded to answer is exactly the state
 runaway growth creates), growth freezes instead of compounding blind."""
 
+SANDBOX_PRESSURE_WINDOW = 100
+"""Rolling window of train rollout outcomes used to detect sandbox/infra saturation."""
+
+SANDBOX_PRESSURE_MIN_SAMPLES = 40
+"""Minimum outcomes before sandbox-pressure freeze/cut triggers."""
+
+SANDBOX_FREEZE_RATE = 0.10
+"""Freeze concurrency growth once rolling infra error rate reaches this fraction."""
+
+SANDBOX_CUT_RATE = 0.20
+"""Trim concurrency once rolling infra error rate reaches this fraction."""
+
+SANDBOX_CUT_FRACTION = 0.90
+"""A sandbox-pressure cut targets this fraction of the active/capped pool."""
+
+SANDBOX_CEILING_FRACTION = 0.90
+"""A sandbox-pressure cut caps further growth at this fraction of the saturated pool."""
+
+SANDBOX_CEILING_RECOVERY = 1.02
+"""The sandbox ceiling rises by this factor per pipeline turnover while errors stay below freeze."""
+
+SANDBOX_CUT_COOLDOWN_S = 120.0
+"""Minimum seconds between consecutive sandbox-pressure trims so the window reflects the lower cap."""
+
 
 Signal = Literal["clear", "soft", "hard"]
 """Engine pressure, in increasing severity."""
@@ -130,6 +164,7 @@ class EngineLoadSample:
     # Prefix-cache token queries/hits since the previous poll (0 without a baseline)
     prefix_cache_queries_delta: float = 0.0
     prefix_cache_hits_delta: float = 0.0
+    fleet_complete: bool = True
 
 
 class ConcurrencyController:
@@ -150,15 +185,26 @@ class ConcurrencyController:
         # Growth gate from the last poll, consumed by per-completion growth
         self.can_grow = False
         self.can_grow_until = 0.0
+        self.headroom_polls = 0
+        self.turnover_growth = TURNOVER_GROWTH
+        self.running_per_engine = 0.0
         self.prev_waiting: dict[str, int] = {}
+        self.preemption_cooldown = 0
         self.queue_overload_polls = 0
         self.prefill_thrash_polls = 0
         self.trim_cooldown = 0
         # After a cut, ignore further cuts until inflight has drained below
         # the new cap — the overload during drain is stale
         self.draining = False
+        self.isolated_drain = False
         # Pool size just below where KV last overflowed; growth stops here
         self.kv_ceiling: float | None = None
+        # Rolling infra/sandbox error window for backend capacity backpressure
+        self._infra_window: deque[bool] = deque(maxlen=SANDBOX_PRESSURE_WINDOW)
+        self._infra_error_count = 0
+        self.sandbox_pressure = False
+        self.sandbox_ceiling: float | None = None
+        self._sandbox_cut_until = 0.0
 
         self.set_limit: Callable[[int], None] | None = None
         self.get_inflight: Callable[[], int] | None = None
@@ -188,20 +234,79 @@ class ConcurrencyController:
             return
         if (
             self.can_grow
+            and not self.draining
+            and not self.sandbox_pressure
             and time.monotonic() < self.can_grow_until
             and inflight >= BINDING_FRACTION * self.max_inflight
         ):
+            growth = self.turnover_growth if kind == "train" else TURNOVER_GROWTH
             if self.kv_ceiling is not None:
                 self.kv_ceiling *= KV_CEILING_RECOVERY**fraction
-            grown = self.cap * TURNOVER_GROWTH**fraction
+            if self.sandbox_ceiling is not None:
+                recovery = SANDBOX_CEILING_RECOVERY
+                if growth > TURNOVER_GROWTH:
+                    recovery = min(growth, SANDBOX_RECOVERY_WITH_HEADROOM)
+                self.sandbox_ceiling *= recovery**fraction
+            grown = self.cap * growth**fraction
             if self.kv_ceiling is not None:
                 grown = min(grown, max(self.cap, self.kv_ceiling))
+            if self.sandbox_ceiling is not None:
+                grown = min(grown, max(self.cap, self.sandbox_ceiling))
             self.cap = self.clamp(grown)
             self.apply_limit(int(self.cap), reason=None)
+
+    def record_infra_outcome(self, error_type: str | None) -> None:
+        """Feed each train attempt's infra-error classification (None = ok/non-infra).
+
+        Freezes growth above ``SANDBOX_FREEZE_RATE`` and trims ``max_inflight``
+        with a slowly-recovering ``sandbox_ceiling`` above ``SANDBOX_CUT_RATE``,
+        preventing the controller from pushing past a saturated sandbox pool
+        while vLLM KV usage still reads clear.
+        """
+        is_err = error_type is not None
+        if len(self._infra_window) == SANDBOX_PRESSURE_WINDOW and self._infra_window[0]:
+            self._infra_error_count -= 1
+        self._infra_window.append(is_err)
+        if is_err:
+            self._infra_error_count += 1
+        n = len(self._infra_window)
+        if n < SANDBOX_PRESSURE_MIN_SAMPLES:
+            return
+        rate = self._infra_error_count / n
+        if rate >= SANDBOX_FREEZE_RATE / 2:
+            self.headroom_polls = 0
+            self.turnover_growth = TURNOVER_GROWTH
+        self.sandbox_pressure = rate >= SANDBOX_FREEZE_RATE
+        if rate < SANDBOX_CUT_RATE or self.draining:
+            return
+        now = time.monotonic()
+        if now < self._sandbox_cut_until:
+            return
+        inflight = self.get_inflight() if self.get_inflight is not None else self.max_inflight
+        base = min(inflight, self.max_inflight) if inflight > 0 else self.max_inflight
+        if base <= self.floor:
+            return
+        self.sandbox_ceiling = max(float(self.floor), SANDBOX_CEILING_FRACTION * base)
+        target = int(self.clamp(base * SANDBOX_CUT_FRACTION))
+        self.resize_down(
+            target,
+            reason=(
+                f"sandbox pressure ({self._infra_error_count}/{n} = {rate:.1%}, "
+                f"ceiling {int(self.sandbox_ceiling)})"
+            ),
+        )
+        self.draining = True
+        self.isolated_drain = False
+        self._sandbox_cut_until = now + SANDBOX_CUT_COOLDOWN_S
 
     def observe(self, samples: list[EngineLoadSample]) -> None:
         """Per-poll engine load push from the metrics collector: classify the
         signal, gate growth, and apply trims and cuts."""
+        complete = bool(samples) and all(sample.fleet_complete for sample in samples)
+        self.can_grow = False
+        self.turnover_growth = TURNOVER_GROWTH
+        if not complete or time.monotonic() >= self.can_grow_until:
+            self.headroom_polls = 0
         if not samples:
             return
         for sample in samples:
@@ -225,6 +330,7 @@ class ConcurrencyController:
         # The remaining overload signals read decode engines only
         samples = [sample for sample in samples if sample.role != "prefill"]
         if not samples:
+            self.headroom_polls = 0
             return
 
         worst: Signal = "clear"
@@ -232,10 +338,10 @@ class ConcurrencyController:
         total_usage = 0.0
         total_running = 0
         total_queued = 0
-        preempted = False
+        preemptions = 0
         for sample in samples:
             if sample.preemptions_delta > 0:
-                preempted = True
+                preemptions += sample.preemptions_delta
                 worst = "hard"
             if sample.waiting > 0 and self.prev_waiting.get(sample.engine_id, 0) > 0:
                 worst = max(worst, "soft", key=SEVERITY.__getitem__)
@@ -245,6 +351,22 @@ class ConcurrencyController:
             total_queued += sample.waiting_capacity if sample.waiting_capacity is not None else sample.waiting
         self.prev_waiting = {sample.engine_id: sample.waiting for sample in samples}
         mean_usage = total_usage / len(samples)
+        preempted = preemptions > 0
+        # A long request on a single replica can evict a sequence while
+        # the remaining engines have ample headroom. Retain the fleet-wide
+        # backoff for bursts, repeated evictions, queues and high mean KV.
+        isolated = (
+            self.config.scale_isolated_preemptions
+            and complete
+            and len(samples) >= 8
+            and preemptions == 1
+            and not self.draining
+            and not self.preemption_cooldown
+            and mean_usage < self.config.kv_usage_grow
+            and not total_queued
+            and not prefill_queued
+        )
+        self.preemption_cooldown = QUEUE_PERSISTENCE_POLLS if preempted else max(0, self.preemption_cooldown - 1)
 
         if total_running > 0 and total_queued > QUEUE_RATIO * total_running:
             self.queue_overload_polls += 1
@@ -263,19 +385,49 @@ class ConcurrencyController:
         # left behind must not trigger follow-up cuts.
         if (
             self.draining
+            and complete
             and inflight <= self.max_inflight
             and not preempted
             and not queue_overload
             and not prefill_overload
         ):
             self.draining = False
+            self.isolated_drain = False
         self.trim_cooldown = max(0, self.trim_cooldown - 1)
-        self.can_grow = worst == "clear" and total_queued == 0 and not self.draining
-        self.can_grow_until = time.monotonic() + GROWTH_GATE_TTL_S
+        self.can_grow = complete and worst == "clear" and total_queued == 0 and not self.draining
+        now = time.monotonic()
+        self.can_grow_until = now + GROWTH_GATE_TTL_S
+        self.running_per_engine = total_running / len(samples)
+        # A low running count during startup, a policy pause or an environment
+        # outage is not spare capacity. Require active work across all replicas
+        # and a full healthy window. The normal growth gate still applies.
+        target_running = self.config.target_running_per_engine
+        if (
+            target_running is not None
+            and self.can_grow
+            and not self.trim_cooldown
+            and not self.preemption_cooldown
+            and now >= self._sandbox_cut_until
+            and len(self._infra_window) == SANDBOX_PRESSURE_WINDOW
+            and self.sandbox_error_rate < SANDBOX_FREEZE_RATE / 2
+            and inflight >= BINDING_FRACTION * self.max_inflight
+            and total_running >= inflight / 2
+            and self.running_per_engine * TURNOVER_GROWTH < target_running
+            and mean_usage < 0.9 * self.config.kv_usage_grow
+            and all(s.running > 0 and s.waiting == 0 for s in samples)
+        ):
+            self.headroom_polls += 1
+            if self.headroom_polls >= HEADROOM_POLLS:
+                ratio = target_running / self.running_per_engine
+                # Aim to close the gap over half a turnover. A full
+                # turnover can take most of an update on long tool tasks.
+                self.turnover_growth = min(MAX_TURNOVER_GROWTH, ratio * ratio)
+        else:
+            self.headroom_polls = 0
 
         # First capacity observation without a user-set start: derive the
         # pessimistic starting cap, once
-        if not self.bootstrapped and self.capacity is not None:
+        if not self.bootstrapped and complete and self.capacity is not None:
             self.bootstrapped = True
             cost = float(self.engine_max_len or self.fallback_cost)
             self.cap = self.clamp(self.capacity / cost)
@@ -285,7 +437,9 @@ class ConcurrencyController:
             )
             self.apply_limit(int(self.cap), reason=None)
 
-        if self.draining:
+        # A discounted cut is provisional. Escalate it once if overload
+        # persists without an intervening clean poll, then wait for drain.
+        if self.draining and not (self.isolated_drain and (preempted or queue_overload or prefill_overload)):
             return
 
         if preempted or queue_overload or prefill_overload:
@@ -294,11 +448,17 @@ class ConcurrencyController:
                 self.prefill_thrash_polls = 0
                 target = int(self.clamp(inflight * QUEUE_CUT_FRACTION))
                 reason = "queue overload" if queue_overload else "prefill cache thrash"
+            elif isolated:
+                fraction = (1 - PREEMPTION_CUT_FRACTION) / len(samples)
+                target = int(self.clamp(self.max_inflight * (1 - fraction)))
+                reason = "isolated preemption"
             else:
                 target = int(self.clamp(inflight * PREEMPTION_CUT_FRACTION))
                 reason = "preemptions"
+            reason += f", evictions={preemptions}, decode_engines={len(samples)}, mean_kv={mean_usage:.2f}"
             self.resize_down(target, reason=reason)
             self.draining = True
+            self.isolated_drain = isolated
             return
 
         if mean_usage > KV_USAGE_SOFT_CAP and inflight > 0 and self.trim_cooldown == 0:
@@ -344,11 +504,19 @@ class ConcurrencyController:
 
     # ── observability ────────────────────────────────────────────────────────
 
+    @property
+    def sandbox_error_rate(self) -> float:
+        return (self._infra_error_count / len(self._infra_window)) if self._infra_window else 0.0
+
     def gauges(self) -> dict[str, float]:
         return {
             "concurrency/max_inflight": float(self.max_inflight),
             "concurrency/turnover": self.turnover,
+            "concurrency/running_per_engine": self.running_per_engine,
+            "concurrency/turnover_growth": self.turnover_growth,
             "concurrency/capacity": float(self.capacity or 0),
             "concurrency/signal": float(SEVERITY[self.signal]),
             "concurrency/kv_ceiling": float(self.kv_ceiling or 0),
+            "concurrency/sandbox_ceiling": float(self.sandbox_ceiling or 0),
+            "concurrency/sandbox_error_rate": self.sandbox_error_rate,
         }

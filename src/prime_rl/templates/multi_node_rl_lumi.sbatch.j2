@@ -21,6 +21,7 @@
 #SBATCH --exclude={{ exclude }}
 {%- endif %}
 #SBATCH --exclusive=user
+#SBATCH --signal=B:TERM@{{ (cleanup_grace_period or 0) + 120 }}
 #SBATCH --output={{ launcher_log_dir }}/job_%j.log
 #SBATCH --error={{ launcher_log_dir }}/job_%j.log
 
@@ -162,6 +163,26 @@ echo "MODEL_EXPRESS_PORT=${MODEL_EXPRESS_PORT}"
 export ORCH_PROCID
 export ORCH_ADDR="${HOSTNAMES[$ORCH_PROCID]}"
 echo "ORCH_ADDR=${ORCH_ADDR}"
+{% if num_infer_nodes > 1 %}
+# Shard launcher-managed env servers across inference nodes, excluding ORCH_PROCID when
+# orchestrator_on_inference is set so the orchestrator node keeps full host-RAM headroom.
+ENV_SERVER_PROCIDS=()
+ENV_SERVER_HOSTS=()
+for ((_p = 0; _p < NUM_INFER_NODES; _p++)); do
+    if [ "$_p" -eq "$ORCH_PROCID" ]; then continue; fi
+    ENV_SERVER_PROCIDS+=( "$_p" )
+    ENV_SERVER_HOSTS+=( "${HOSTNAMES[$_p]}" )
+done
+export ENV_SERVER_PROCIDS_STR="${ENV_SERVER_PROCIDS[*]}"
+export ENV_SERVER_HOSTS_STR="${ENV_SERVER_HOSTS[*]}"
+echo "ENV_SERVER_HOSTS=${ENV_SERVER_HOSTS_STR}"
+{% else %}
+export ENV_SERVER_PROCIDS_STR="$ORCH_PROCID"
+export ENV_SERVER_HOSTS_STR=""
+{% endif %}
+{% if env_server_specs %}
+mkdir -p "$LOG_DIR/envs/train" "$LOG_DIR/envs/eval"
+{% endif %}
 
 # Build only package metadata; the verified shared SIF supplies GPU dependencies.
 export LUMI_ROOT=${LUMI_ROOT:-/scratch/project_465002751/rasmus}
@@ -201,7 +222,67 @@ export PRIME_RL_ENVIRONMENT_SITE_PACKAGES="{{ orchestrator_env_vars['PRIME_RL_EN
 # lumi_job_container.sh binds the gfx90a vLLM overlay files at container start.
 export PRIME_RL_VLLM_OVERLAY="{{ inference_env_vars['PRIME_RL_VLLM_OVERLAY'] }}"
 {%- endif %}
-srun --kill-on-bad-exit=1 "$PROJECT_DIR/scripts/lumi_job_container.sh" bash -s <<'LAUNCH_SH'
+# Job-exit UCloud sandbox cleanup: sweep any sandboxes tagged with this job's
+# unique SLURM_JOB_ID / PRL_RUN_ID so crashes, circuit-breaker aborts, scancel,
+# or Slurm wall-time TIMEOUT never leave orphaned sandboxes behind.
+_UCLOUD_CLEANED=0
+cleanup_ucloud_sandboxes() {
+    if [ "$_UCLOUD_CLEANED" -ne 0 ]; then
+        return 0
+    fi
+    _UCLOUD_CLEANED=1
+    local ucloud_url="${UCLOUD_SANDBOX_URL:-${UCLOUD_SANDBOX_API_URL:-${UCLOUD_SANDBOX_BASE_URL:-}}}"
+    if [ -z "$ucloud_url" ] || [ -z "${UCLOUD_SANDBOX_API_TOKEN:-}" ]; then
+        return 0
+    fi
+    local label_args=()
+    if [ -n "${SLURM_JOB_ID:-}" ]; then
+        label_args+=( --label-kv "slurm_job_id=${SLURM_JOB_ID}" )
+    fi
+    if [ -n "${PRL_RUN_ID:-}" ]; then
+        label_args+=( --label-kv "prl_run_id=${PRL_RUN_ID}" )
+    fi
+    if [ "{% raw %}${#label_args[@]}{% endraw %}" -eq 0 ]; then
+        return 0
+    fi
+    echo "[job-exit] Sweeping UCloud sandboxes (${label_args[*]})"
+    ROCR_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" CUDA_VISIBLE_DEVICES="" \
+        "$PROJECT_DIR/scripts/lumi_job_container.sh" python \
+        "$PROJECT_DIR/scripts/cleanup_ucloud_sandboxes.py" \
+        "${label_args[@]}" \
+        --max-workers 24 \
+        --deadline-seconds 90 \
+        --allow-list-failure || true
+}
+
+SRUN_PID=""
+on_batch_signal() {
+    local sig="$1"
+    trap - TERM INT
+    echo "[job-exit] Batch shell caught SIG${sig}; forwarding TERM to srun (pid=${SRUN_PID:-none})"
+    if [ -n "${SRUN_PID:-}" ] && kill -0 "$SRUN_PID" 2>/dev/null; then
+        kill -TERM "$SRUN_PID" 2>/dev/null || true
+        local waited=0
+        local max_wait={{ (cleanup_grace_period or 0) + 20 }}
+        while kill -0 "$SRUN_PID" 2>/dev/null && [ "$waited" -lt "$max_wait" ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        if kill -0 "$SRUN_PID" 2>/dev/null; then
+            echo "[job-exit] srun still alive after ${max_wait}s; sending SIGKILL before sandbox cleanup"
+            kill -KILL "$SRUN_PID" 2>/dev/null || true
+        fi
+        wait "$SRUN_PID" 2>/dev/null || true
+    fi
+    cleanup_ucloud_sandboxes
+    exit 143
+}
+
+trap cleanup_ucloud_sandboxes EXIT
+trap 'on_batch_signal TERM' TERM
+trap 'on_batch_signal INT' INT
+
+srun --kill-on-bad-exit=1 "$PROJECT_DIR/scripts/lumi_job_container.sh" bash -s <<'LAUNCH_SH' &
     # pipefail ensures `cmd | tee log` propagates `cmd` failures, and the
     # wait/cleanup block at the end of this script surfaces background
     # process crashes (router, orchestrator) as task failures.
@@ -507,6 +588,34 @@ else
     ) &
 {% if num_infer_nodes > 0 %}    fi{% endif %}
 {% if num_infer_nodes > 0 %}
+{%- if env_server_specs %}
+# Launch launcher-managed env servers sharded across ENV_SERVER_PROCIDS (all inference
+# nodes except ORCH_PROCID when NUM_INFER_NODES > 1; loopback on ORCH_PROCID otherwise).
+# Each env server runs in a subshell with orchestrator_env_vars and GPU visibility masked
+# so it never allocates ROCm contexts on vLLM's GPUs or mutates inference env vars.
+read -r -a ENV_SERVER_PROCIDS <<< "$ENV_SERVER_PROCIDS_STR"
+NUM_ENV_SERVER_PROCIDS={% raw %}${#ENV_SERVER_PROCIDS[@]}{% endraw %}
+{%- for spec in env_server_specs %}
+if [ "$SLURM_PROCID" -eq "${ENV_SERVER_PROCIDS[$(( {{ spec.index }} % NUM_ENV_SERVER_PROCIDS ))]}" ]; then
+    (
+        export ROCR_VISIBLE_DEVICES="" HIP_VISIBLE_DEVICES="" CUDA_VISIBLE_DEVICES=""
+{%- if orchestrator_env_vars %}
+{%- for key, value in orchestrator_env_vars.items() %}
+        export {{ key }}="{{ value }}"
+{%- endfor %}
+{%- endif %}
+        if [ -n "$ENV_SERVER_HOSTS_STR" ]; then
+            ENV_BIND_ADDR="tcp://0.0.0.0:{{ spec.port }}"
+        else
+            ENV_BIND_ADDR="tcp://127.0.0.1:{{ spec.port }}"
+        fi
+        uv run env-server @ "$CONFIG_DIR/envs/{{ spec.split }}/{{ spec.name }}.json" \
+            --serve.address "$ENV_BIND_ADDR"
+    ) > "$LOG_DIR/envs/{{ spec.split }}/{{ spec.name }}.log" 2>&1 &
+fi
+{%- endfor %}
+{%- endif %}
+
 # Launch the orchestrator on the node ORCH_ADDR points at (see the ORCH_PROCID
 # computation above). Top-level (after the role if/else) so the wait -n teardown
 # covers it.
@@ -514,29 +623,13 @@ if [ "$SLURM_PROCID" -eq "$ORCH_PROCID" ]; then
     ORCHESTRATOR_ARGS="@ $CONFIG_DIR/orchestrator.json"
     ORCHESTRATOR_ARGS="$ORCHESTRATOR_ARGS --model.client.base-url $INFER_URLS"
     ORCHESTRATOR_ARGS="$ORCHESTRATOR_ARGS --model.client.admin-base-url $ADMIN_URLS"
+    if [ -n "$ENV_SERVER_HOSTS_STR" ]; then
+        ORCHESTRATOR_ARGS="$ORCHESTRATOR_ARGS --env-server-hosts $ENV_SERVER_HOSTS_STR"
+    fi
 {%- if orchestrator_env_vars %}
     # Orchestrator env vars from [env_vars] + [orchestrator.env_vars]
 {%- for key, value in orchestrator_env_vars.items() %}
     export {{ key }}="{{ value }}"
-{%- endfor %}
-{%- endif %}
-{%- if train_env_names or eval_env_names %}
-
-    # Launch one env server per source next to the orchestrator, which connects to each
-    # source at its deterministic loopback address (so this node), polling until they are
-    # up — the servers and the orchestrator start in parallel.
-    # NOTE: keep this block free of single quotes. The whole srun body is one
-    # single-quoted bash -c string, so a stray quote closes it early and the rest of
-    # the script fails to parse.
-{%- for name in train_env_names %}
-    mkdir -p $LOG_DIR/envs/train
-    uv run env-server @ $CONFIG_DIR/envs/train/{{ name }}.json \
-        > $LOG_DIR/envs/train/{{ name }}.log 2>&1 &
-{%- endfor %}
-{%- for name in eval_env_names %}
-    mkdir -p $LOG_DIR/envs/eval
-    uv run env-server @ $CONFIG_DIR/envs/eval/{{ name }}.json \
-        > $LOG_DIR/envs/eval/{{ name }}.log 2>&1 &
 {%- endfor %}
 {%- endif %}
 
@@ -596,3 +689,10 @@ for pid in $REMAINING_PIDS; do
 done
 exit $EXIT_CODE
 LAUNCH_SH
+SRUN_PID=$!
+set +e
+wait "$SRUN_PID"
+SRUN_EXIT=$?
+set -e
+cleanup_ucloud_sandboxes
+exit "$SRUN_EXIT"

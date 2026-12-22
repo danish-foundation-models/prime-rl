@@ -1,7 +1,7 @@
 # Munin 2.0 RL run history (Gefion, r5)
 
 Munin 2.0 is the **step-100 checkpoint of run r5** (`gefion-super-r6s2638-8t4p4d-tp8-r5`): Nemotron 3
-Super (the r6 SFT export, LUMI step 2619), trained with prime-rl on Gefion (DGX H100) with disaggregated
+Super (the r6 SFT export, LUMI step 2638), trained with prime-rl on Gefion (DGX H100) with disaggregated
 TP8+EP8 prefill/decode inference. r5 ran from step 0 to 160 as five kept segments (Slurm jobs) in one
 run directory. Steps 111–160 came after a restart with several changes and are **not** in Munin 2.0;
 they matter only for checkpoint merges that use a later step (for example M1 = mean of steps 75, 100
@@ -126,6 +126,8 @@ gradient (`mask_runaway_turns`), and stale drops at max_off_policy 6 removed lon
 - **r4** (job 535011, 11-02): adds `7ec8a55e`. Crashed after step 2 on a lone surrogate (`4ae8ec6b`).
 
 Their configs are in `configs/gefion/runs/{r2,r3,r4}/` (`555a3833`).
+
+Continuing Munin 2.0 on LUMI is described in `docs/lumi-munin2.md`.
 
 ## Reproducing a segment
 

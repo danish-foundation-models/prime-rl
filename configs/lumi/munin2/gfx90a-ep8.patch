@@ -1,0 +1,44 @@
+--- a/vllm/model_executor/layers/fused_moe/experts/triton_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/triton_moe.py
+@@ -356,6 +356,21 @@
+             )
+         )
+
++        # On gfx90a the ReLU2 EP path discards remote routes before
++        # padding. At most E local experts can each waste BLOCK_SIZE_M - 1
++        # slots. Limit the launch grid of both GEMMs without a device sync.
++        if (
++            _ON_GFX90A
++            and expert_map is not None
++            and activation == MoEActivation.RELU2_NO_MUL
++            and self._lora_context is None
++            and sorted_token_ids is not None
++            and E == 64
++            and global_num_experts == 512
++        ):
++            max_rows = topk_ids.numel() + E * (config["BLOCK_SIZE_M"] - 1)
++            sorted_token_ids = sorted_token_ids[:max_rows]
++
+         # LoRA w13: applied to intermediate_cache1 before activation. When
+         # the LoRA layer requested a dual-stream schedule, we run base w13
+         # GEMM on the default stream and the LoRA fast-path on aux_stream;
+--- a/vllm/model_executor/layers/fused_moe/configs/E=64,N=2688,device_name=AMD_Instinct_MI250X.json
++++ b/vllm/model_executor/layers/fused_moe/configs/E=64,N=2688,device_name=AMD_Instinct_MI250X.json
+@@ -19,7 +19,16 @@
+     "num_stages": 2
+   },
+   "64": {
+-    "BLOCK_SIZE_M": 32,
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 64,
++    "BLOCK_SIZE_K": 128,
++    "GROUP_SIZE_M": 1,
++    "SPLIT_K": 1,
++    "num_warps": 4,
++    "num_stages": 2
++  },
++  "96": {
++    "BLOCK_SIZE_M": 16,
+     "BLOCK_SIZE_N": 64,
+     "BLOCK_SIZE_K": 128,
+     "GROUP_SIZE_M": 1,

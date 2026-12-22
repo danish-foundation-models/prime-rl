@@ -25,7 +25,7 @@ from prime_rl.utils.pathing import (
     get_launcher_dir,
     get_launcher_log_dir,
     prepare_attempt_dirs,
-    resolve_latest_ckpt_step,
+    resolve_rl_resume_step,
     validate_run_dir,
     write_launch_artifacts,
 )
@@ -67,6 +67,21 @@ def env_servers(config: RLConfig) -> list[tuple[str, EnvConfig, str]]:
 def env_server_names(config: RLConfig, split: str) -> list[str]:
     """Names of the launcher-managed env servers for one split."""
     return [source.resolved_name for source_split, source, _ in env_servers(config) if source_split == split]
+
+
+def env_server_specs(config: RLConfig) -> list[dict[str, str | int]]:
+    """Positional metadata for every launcher-managed env server (used for multi-node sharding)."""
+    base_port = config.orchestrator.env_server_base_port
+    return [
+        {
+            "split": split,
+            "name": source.resolved_name,
+            "index": index,
+            "port": base_port + index,
+        }
+        for index, (split, source) in enumerate(config.orchestrator.env_sources)
+        if source.serve.address is None
+    ]
 
 
 def write_config(config: RLConfig, output_dir: Path, exclude: set[str] | None = None) -> None:
@@ -111,6 +126,16 @@ def write_subconfigs(config: RLConfig, output_dir: Path) -> None:
         }
         with open(env_dir / f"{source.resolved_name}.json", "w") as f:
             json.dump(env_server_dict, f, indent=2)
+
+
+def _gpu_visibility(device_ids: list[int]) -> dict[str, str]:
+    # On ROCm an inherited HIP mask takes precedence over CUDA's. vLLM
+    # rejects conflicting values, and torch could run both roles on GPU 0.
+    visible = ",".join(map(str, device_ids))
+    env = {"CUDA_VISIBLE_DEVICES": visible}
+    if "HIP_VISIBLE_DEVICES" in os.environ or "ROCR_VISIBLE_DEVICES" in os.environ:
+        env["HIP_VISIBLE_DEVICES"] = visible
+    return env
 
 
 def rl_local(config: RLConfig):
@@ -207,7 +232,7 @@ def rl_local(config: RLConfig):
                         **DEFAULT_INFERENCE_ENV_VARS,
                         **config.env_vars,
                         **config.inference.env_vars,
-                        "CUDA_VISIBLE_DEVICES": ",".join(map(str, infer_gpu_ids)),
+                        **_gpu_visibility(infer_gpu_ids),
                     },
                     stdout=log_file,
                     stderr=log_file,
@@ -351,7 +376,7 @@ def rl_local(config: RLConfig):
                     **config.trainer.env_vars,
                     **wandb_shared_env,
                     "WANDB_SHARED_LABEL": "trainer",
-                    "CUDA_VISIBLE_DEVICES": ",".join(map(str, trainer_gpu_ids)),
+                    **_gpu_visibility(trainer_gpu_ids),
                 },
                 stdout=log_file,
                 stderr=log_file,
@@ -450,9 +475,10 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
         else {}
     )
 
-    # Env servers launch next to the orchestrator, one per launcher-managed train/eval source.
+    # Env servers launch next to the orchestrator (or sharded across inference nodes on LUMI).
     train_env_names = env_server_names(config, "train")
     eval_env_names = env_server_names(config, "eval")
+    env_server_spec_list = env_server_specs(config)
 
     nixl_broadcast = (
         config.weight_broadcast
@@ -525,6 +551,7 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
             orchestrator_on_inference=config.deployment.orchestrator_on_inference,
             train_env_names=train_env_names,
             eval_env_names=eval_env_names,
+            env_server_specs=env_server_spec_list,
             **modelexpress_vars,
         )
     else:
@@ -566,6 +593,7 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
             inference_env_vars=inference_env_vars,
             train_env_names=train_env_names,
             eval_env_names=eval_env_names,
+            env_server_specs=env_server_spec_list,
             **modelexpress_vars,
         )
 
@@ -647,9 +675,25 @@ def rl(config: RLConfig):
     assert config.run.name is not None  # resolved at construction
     os.environ["PRL_RUN_NAME"] = config.run.name
 
-    resuming = config.resume is not None
+    resume = config.trainer.resume
+    resuming = resume is not None
     clean = config.clean and not os.environ.get("NEVER_CLEAN")
-    ckpt_output_dir = config.ckpt.output_dir if config.ckpt else None
+    ckpt_output_dir = config.trainer.ckpt.output_dir if config.trainer.ckpt else None
+    resume_step = None
+    if resume is not None:
+        resume_step = resolve_rl_resume_step(
+            get_ckpt_dir(ckpt_output_dir or config.run_dir),
+            get_ckpt_dir(config.run_dir),
+            step=resume.dir_step if resume.dir is not None else resume.step,
+            external=resume.dir,
+            max_steps=config.trainer.max_steps,
+        )
+        if resume.dir is None and resume_step is not None:
+            # Pin bare --resume once so asynchronous components cannot race
+            # to select different checkpoint directories.
+            for component in (config, config.trainer, config.orchestrator):
+                if component.resume is not None:
+                    component.resume.step = resume_step
     validate_run_dir(
         config.run_dir,
         output_dir=config.output_dir,
@@ -665,16 +709,6 @@ def rl(config: RLConfig):
         # step is stale. When training from scratch, every existing step directory is
         # stale — without this, a fresh run in a dirty run dir would pick up rollouts
         # from a previous run and the orchestrator would see a negative async level.
-        resume_step: int | None = None
-        if resuming:
-            if config.resume.dir is not None:
-                resume_step = config.resume.dir_step
-            else:
-                resume_step = config.resume.step
-                if resume_step is None:
-                    ckpt_base = ckpt_output_dir if ckpt_output_dir is not None else config.run_dir
-                    resume_step = resolve_latest_ckpt_step(get_ckpt_dir(ckpt_base))
-
         if resume_step is not None:
             get_logger().info(f"Resuming from step {resume_step}, cleaning future rollouts and broadcasts")
             clean_future_steps(config.run_dir, resume_step)
@@ -684,8 +718,11 @@ def rl(config: RLConfig):
 
     config.run_dir.mkdir(parents=True, exist_ok=True)
     if not config.dry_run:
-        from prime_rl.trainer.model import pre_download_model
+        # Slurm submission and local orchestration do not require a GPU.
+        # Avoid importing the trainer's model registry and initializing ROCm.
+        from prime_rl.utils.model_loading import pre_download_model
 
+        os.environ.setdefault("USE_HUB_KERNELS", "NO")
         pre_download_model(config.trainer.model.name, skip_weights=config.trainer.model.debug.random_init)
 
     if config.slurm is not None:

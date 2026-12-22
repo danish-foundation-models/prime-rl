@@ -222,14 +222,33 @@ def get_broadcast_dir(output_dir: Path) -> Path:
     return output_dir / "broadcasts"
 
 
+def get_resume_ready_path(output_dir: Path, step: int | None) -> Path | None:
+    """Optional Slurm rendezvous before initializing the NCCL weight group.
+
+    A requeue reuses its job ID and may resume the same step. Keep the
+    attempt distinct so an old marker cannot pause the new inference pool.
+    """
+    job = os.getenv("SLURM_JOB_ID")
+    if not job or step is None or os.getenv("PRIME_RL_OVERLAP_RESUME") != "1":
+        return None
+    attempt = os.getenv("SLURM_RESTART_COUNT", "0")
+    return get_broadcast_dir(output_dir) / f".resume_ready_{job}_{attempt}_{step}"
+
+
 def get_step_path(path: Path, step: int) -> Path:
     return path / f"step_{step}"
 
 
 def get_all_ckpt_steps(ckpt_dir: Path) -> list[int]:
     """Gets all checkpoint steps from the checkpoint directory, sorted in ascending order."""
-    step_dirs = list(ckpt_dir.glob("step_*"))
-    return sorted([int(step_dir.name.split("_")[-1]) for step_dir in step_dirs])
+    # Ignore staging directories and sidecar files. Cleanup reconstructs paths
+    # from the number, so only accept the canonical names get_step_path uses.
+    steps = []
+    for path in ckpt_dir.glob("step_*"):
+        suffix = path.name.removeprefix("step_")
+        if suffix.isdecimal() and str(int(suffix)) == suffix and path.is_dir():
+            steps.append(int(suffix))
+    return sorted(steps)
 
 
 def resolve_latest_ckpt_step(ckpt_dir: Path) -> int | None:
@@ -243,6 +262,41 @@ def resolve_latest_ckpt_step(ckpt_dir: Path) -> int | None:
     logger = get_logger()
     logger.info(f"Found latest checkpoint in {ckpt_dir}: {latest_step}")
     return latest_step
+
+
+def resolve_rl_resume_step(
+    trainer_dir: Path,
+    orchestrator_dir: Path,
+    *,
+    step: int | None,
+    external: Path | None,
+    max_steps: int | None,
+) -> int | None:
+    """Choose one published trainer/orchestrator pair before launching either side."""
+    if step is None:
+        # The orchestrator can create step_N long before the trainer finishes
+        # writing DCP. The two sides can also use different checkpoint roots.
+        steps = sorted(set(get_all_ckpt_steps(trainer_dir)) | set(get_all_ckpt_steps(orchestrator_dir)), reverse=True)
+    else:
+        steps = [step]
+    for candidate in steps:
+        trainer = external or get_step_path(trainer_dir, candidate)
+        orchestrator = external or get_step_path(orchestrator_dir, candidate)
+        markers = (trainer / "trainer/.metadata", orchestrator / "orchestrator/progress.pt")
+        missing = [path for path in markers if not path.is_file() or path.stat().st_size == 0]
+        if missing:
+            if step is not None:
+                raise FileNotFoundError(f"Incomplete RL checkpoint at step {candidate}: missing or empty {missing}")
+            get_logger().warning(f"Skipping incomplete RL checkpoint at step {candidate}: missing or empty {missing}")
+            continue
+        if max_steps is not None and candidate >= max_steps:
+            raise ValueError(
+                f"RL checkpoint step {candidate} already reaches max_steps={max_steps}. No updates remain."
+            )
+        return candidate
+    if steps:
+        raise FileNotFoundError(f"No complete RL checkpoint pair in {trainer_dir} and {orchestrator_dir}")
+    return None
 
 
 def has_checkpoints(output_dir: Path) -> bool:

@@ -183,6 +183,22 @@ opts a run out.
 
 ## LUMI Super RL
 
+For Munin 2.1, follow [the 8t16i guide](../../../docs/lumi-munin2.md).
+Prepare its versioned overlay with `bash scripts/lumi_prepare_munin2_overlay.sh`.
+Check that the resolved inference path matches the printed path and the
+orchestrator expects eight ZMQ subscribers per data rank. Use the same
+source revision on both sides of the step-numbered batch transport.
+Check for both trainer and orchestrator checkpoint files before resuming.
+For the LUMI single-node smoke, check
+`./scripts/lumi_run_in_container.sh vllm-router --help` and the CPU imports
+in `docs/lumi.md`. The base layer provides the router executable. Preserve
+Slurm's ROCr allocation and check that inference and training receive
+disjoint local GPU ordinals with matching HIP and CUDA visibility.
+The native dry-run must finish its llm-d executable and slot checks after
+rendering. If it stops there, rerun `./scripts/lumi_run_in_container.sh bash /workdir/scripts/lumi_check_router.sh`
+and distinguish a slow Lustre read from an executable failure. Verify the
+image-specific AITER cache inside the job container before timing startup.
+
 Follow `docs/lumi-rl-super.md` for the shared SIF and external UCloud provider.
 Prepare and pin runtime metadata before submitting GPUs; do not change active
 job source. Use the native LUMI dry-run and inspect attempt-specific JSON configs.
@@ -231,6 +247,9 @@ For multiple inference replicas, combine llm-d KV-utilization, queue and active-
 request scorers with prefix affinity. Validate both HTTP routes with
 `scripts/lumi_kv_router_probe.py --prefix --output <artifact-directory>`.
 Prefix affinity is approximate and must yield to heavy KV occupancy.
+For Munin 2.1, add `--burst` to test active-request weight 4 against a stale
+KV gauge. Check the rendered `maxBusyScore: 1.0`. Without it the pinned
+EPP assigns the same active-request score to every busy backend.
 
 For LUMI Super NCCL startup, enable `PRIME_RL_PAUSE_NCCL_INIT=1` alongside
 `HSA_ENABLE_SDMA=0`. Engines pause before communicator creation and resume only

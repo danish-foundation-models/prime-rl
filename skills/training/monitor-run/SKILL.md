@@ -168,7 +168,41 @@ reducing its active cap. Duration estimates exclude live-policy replacement paus
 Episode slots include tool and verification waits; compare them with actual vLLM
 requests. See [throughput scheduling](../../../docs/throughput-scheduling.md).
 
-The trainer warns when batch wait time exceeds active trainer time. Add inference nodes when this warning persists. The orchestrator warns when policy wait time exceeds active orchestrator time. Add trainer nodes when this warning persists. The orchestrator also warns when it discards more than half of an episode window and reports stale, errored, and no-signal counts.
+When trainer batch wait exceeds active time, check the orchestrator's
+`category shortfall=` and `scheduler/refill_demand/*` alongside reservations,
+available tasks and usable yield. Check preemption counts, capacity queues,
+prefix hits and per-replica KV usage before changing the cap. A partial scrape
+blocks growth. Also inspect `time/pack`, `time/send_batch` and stale, errored
+and no-signal counts. The step deadline covers packing and delivery.
+For long policy waits, inspect the trainer's forward/backward, broadcast and
+checkpoint timings.
+
+Compare `concurrency/prompt_fraction/local_compute`, `local_cache_hit` and
+`external_kv_transfer` under the same prefix. On a tiered KV cache, some
+GPU misses are served from host memory. Use the local computation fraction
+to estimate actual prefill work.
+
+For [Munin 2.1 on LUMI](../../../docs/lumi-munin2.md), check that AITER modules
+load from the bench cache. Compare the busiest replica with the fleet mean
+when queues spike. Check `maxBusyScore: 1.0` and active-request weight 4
+in `inference/llmd/epp.yaml`. The optional convergence toward 64 running
+requests per replica depends on clear polls and 100 recent train outcomes.
+Check `concurrency/turnover_growth` and both ceilings before raising limits.
+For repeated upstream connection terminations before headers, check
+`inference/llmd/envoy.yaml` for a 60-second backend idle timeout and
+the server environment for `VLLM_HTTP_TIMEOUT_KEEP_ALIVE=90`.
+On resume the trainer can restore concurrently with
+inference warmup. If startup stalls, compare the trainer restore and NCCL
+initialization timestamps with the orchestrator's requested policy version.
+Verify the job-specific restore marker and both sides of the checkpoint.
+Compare orchestrator save times with batch shipments. Older runs could
+overwrite the previous sampler checkpoint on a watchdog failure. Current
+runs write periodic and final checkpoints at shipment only.
+Confirm the EP filter selects 64 experts per rank, all eight native weight
+audits pass per replica and the startup broadcast completes. If the first
+batch stalls after packing, check that every CP peer connected and all
+trainer ranks agree on the step.
+Never create an acknowledgement or readiness marker by hand.
 
 `orchestrator.constant_trainer_batch_size` defaults to `true`. It keeps each rollout batch at `orchestrator.batch_size` effective episodes. Set it to `false` for faster collection with variable trainer batch sizes.
 

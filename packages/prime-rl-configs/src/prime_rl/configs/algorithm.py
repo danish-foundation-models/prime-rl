@@ -199,18 +199,52 @@ class BaseAlgoConfig(BaseConfig):
 
 
 class BehaviorPenaltyConfig(BaseConfig):
-    """One bounded deduction for unparsed tool syntax or voluntary reasoning-only exit.
+    """One bounded deduction for unparsed tool syntax, voluntary reasoning-only exit,
+    or (when enabled) exiting immediately after a file edit without running a command.
 
     Applied before the group baseline with a zero reward floor. Task scores are
     preserved. This does not create a signal in all-zero task-reward groups.
     """
 
     penalty: float = Field(0.1, ge=0, le=1, allow_inf_nan=False)
+    penalize_unverified_final_edit: bool = False
+    """Penalize normally-completed traces whose last file-editing tool call has no
+    subsequent shell/command verification call."""
+
+
+class LoopPenaltyConfig(BaseConfig):
+    """Detect repetitive sampled turns — engine repetition stops (``finish_reason == "repetition"``)
+    and low-compressibility sliding windows (catching >64-token and paraphrase loops) — and zero the
+    trajectory's reward before GRPO group centering so looping rollouts are never reinforced."""
+
+    zero_reward: bool = True
+    """Zero the episode's reward to 0.0 before group centering whenever any sampled turn loops
+    (analogous to ``zero_truncated_reward``). Preferred over raw negative turn advantages so all
+    policy updates remain zero-mean and group-balanced."""
+
+    turn_advantage: float | None = Field(None, ge=-1.0, le=0.0, allow_inf_nan=False)
+    """Optional explicit per-turn advantage stamped onto each detected loop turn (<= 0).
+    Defaults to None (disabled) to avoid unbalanced negative-only gradients in all-zero groups."""
+
+    reward_penalty: float = Field(0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    """Optional episode-level reward deduction (floored at 0) when ``zero_reward`` is False."""
+
+    zlib_threshold: float = Field(0.08, gt=0.0, lt=1.0, allow_inf_nan=False)
+    """Flag a sampled turn as looping when any sliding window compresses below this zlib ratio."""
+
+    window_chars: int = Field(2048, ge=256)
+    """Sliding window size in characters for compressibility checks."""
+
+    stride_chars: int = Field(256, ge=32)
+    """Character stride between consecutive compressibility windows."""
 
 
 class GRPOAlgoConfig(BaseAlgoConfig):
     behavior_penalty: BehaviorPenaltyConfig | None = None
     """Opt-in non-negative behavior shaping; applies to successful rollouts too."""
+
+    loop_penalty: LoopPenaltyConfig | None = None
+    """Opt-in loop detector and reward zeroing for verbatim and paraphrase loops."""
 
     type: Literal["grpo"] = "grpo"
     """GRPO: scalar advantage = reward minus the per-group mean baseline,
@@ -220,6 +254,11 @@ class GRPOAlgoConfig(BaseAlgoConfig):
 
     length_penalty: LengthPenaltyConfig | None = None
     """Linear length penalty subtracted from each reward before the GRPO baseline (see ``LinearLengthPenaltyConfig``): a ``pass_rate``-scaled sum of output-token, input-token, and turns terms, each normalized by the group's own max for that quantity. None disables it."""
+
+    length_weighted_baseline: bool = False
+    """Use the token-length-weighted group mean reward ``sum_i(L_i * r_i) / sum_i(L_i)`` as the
+    baseline instead of the plain mean, where ``L_i`` is the number of trainable (mask-True,
+    policy-sampled) tokens of rollout ``i`` summed across all its turns."""
 
     zero_truncated_reward: bool = False
     """Score a truncated trace (``Trace.is_truncated``: a framework limit such as

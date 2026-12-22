@@ -13,11 +13,11 @@ from prime_rl.utils.act_offloading import maybe_activation_offloading
 import torch
 import torch.distributed as dist
 from torch.profiler import profile, ProfilerActivity, record_function
-from prime_rl.trainer.ckpt import Progress, setup_ckpt_manager
-from prime_rl.trainer.optim import setup_optimizer
+from prime_rl.trainer.ckpt import CheckpointManager, Progress, setup_ckpt_manager
+from prime_rl.trainer.optim import OffloadOptimizer, OptimizerLike, setup_optimizer
 from prime_rl.trainer.optim.rounding import StochasticBF16Rounding
 from prime_rl.trainer.scheduler import rescale_learning_rate, restore_adam_eps, setup_scheduler
-from prime_rl.configs.trainer import TrainerConfig
+from prime_rl.configs.trainer import TrainerConfig, validate_scheduler
 from prime_rl.trainer.rl.data import DataLoader, FakeDataLoader
 from prime_rl.utils.cp import (
     gather_for_cp,
@@ -56,20 +56,62 @@ from prime_rl.trainer.utils import (
     filter_rl_trainer_tensor_stats_for_wandb,
     finish_backward,
     get_ckpt_disk_metrics,
+    get_node_host_rss_gib,
     prepare_gradient_offload,
     scale_gradients_,
     setup_full_cpu_optimizer_offload,
     setup_torch_distributed,
+    trim_process_memory,
 )
 from prime_rl.trainer.world import get_world
 from prime_rl.trainer.lora import get_lora_state
 from prime_rl.trainer.models.layers.lora import set_lora_num_tokens
 from prime_rl.utils.heartbeat import Heartbeat
 from prime_rl.utils.metrics_server import HealthServer, MetricsServer
+from prime_rl.utils.pathing import get_resume_ready_path
 from prime_rl import monitors
 from prime_rl.utils.config import cli
 from prime_rl.utils.process import set_proc_title
 from prime_rl.utils.utils import clean_exit, resolve_latest_ckpt_step
+
+
+def restore_rl_checkpoint(
+    config: TrainerConfig,
+    manager: CheckpointManager,
+    step: int,
+    model: torch.nn.Module,
+    optimizer: OptimizerLike,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+) -> Progress:
+    """Restore one policy and align both counters and learning rate for its next update."""
+    resume_dir = config.resume.dir if config.resume else None
+    skip = manager.config
+    progress = Progress()
+    # A fresh scheduler may already be partway through warmup initialization.
+    # The optimizer checkpoint would overwrite its chosen starting rates.
+    start_rates = [(g["initial_lr"], g["lr"]) for g in scheduler.optimizer.param_groups]
+    manager.load(
+        step,
+        model,
+        [optimizer],
+        None if skip.skip_scheduler else scheduler,
+        None if skip.skip_progress else progress,
+        path=resume_dir / "trainer" if resume_dir is not None else None,
+    )
+    if not skip.skip_progress and progress.step != step:
+        raise ValueError(f"Trainer checkpoint step {progress.step} does not match requested step {step}")
+    if skip.skip_scheduler:
+        for group, rates in zip(scheduler.optimizer.param_groups, start_rates, strict=True):
+            group["initial_lr"], group["lr"] = rates
+    else:
+        # Offload restores tensor state in place without loading scalar groups.
+        groups_loaded = not skip.skip_optimizer and not isinstance(optimizer, OffloadOptimizer)
+        rescale_learning_rate(optimizer, scheduler, config.optim.lr, optimizer_loaded=groups_loaded)
+    if config.optim.type == "adamw":
+        restore_adam_eps(optimizer, config.optim.eps)
+    # Match the orchestrator's policy version even when resetting counters.
+    progress.step = step + 1
+    return progress
 
 
 @clean_exit
@@ -142,6 +184,12 @@ def train(config: TrainerConfig):
             checkpoint_step = config.resume.step
             if checkpoint_step is None:
                 checkpoint_step = resolve_latest_ckpt_step(ckpt_manager.ckpt_dir)
+    if checkpoint_step is not None and config.max_steps is not None and checkpoint_step >= config.max_steps:
+        raise ValueError(f"Checkpoint step {checkpoint_step} already reaches max_steps={config.max_steps}")
+    scheduler_steps = config.max_steps
+    if checkpoint_step is not None and ckpt_manager.config.skip_scheduler and scheduler_steps is not None:
+        scheduler_steps -= checkpoint_step
+        validate_scheduler(config.scheduler, scheduler_steps)
 
     # Initialize the model and tokenizer
     logger.info(f"Initializing model ({config.model})")
@@ -174,25 +222,31 @@ def train(config: TrainerConfig):
     logger.debug(f"Initialized optimizer in {format_time(time.perf_counter() - t0)}")
 
     logger.info(f"Initializing scheduler ({config.scheduler})")
-    scheduler = setup_scheduler(optimizer, config.scheduler, config.max_steps, config.optim.lr)
+    scheduler = setup_scheduler(optimizer, config.scheduler, scheduler_steps, config.optim.lr)
 
-    # Set up weight broadcast (skip when using fake data since there's no inference server)
-    if config.data.fake:
-        weight_sender = None
-        logger.info("Skipping weight broadcast setup (fake data mode)")
-    else:
+    def initialize_sender():
+        if config.data.fake:
+            logger.info("Skipping weight broadcast setup (fake data mode)")
+            return None
         logger.info(f"Initializing weight broadcast ({config.weight_broadcast})")
         t0 = time.perf_counter()
-        weight_sender = setup_weight_sender(
+        sender = setup_weight_sender(
             config.output_dir,
             config.weight_broadcast,
             parallel_dims,
             config.model.lora,
         )
-        logger.debug(f"Initialized weight broadcast in {format_time(time.perf_counter() - t0)}")
+        logger.info(f"Initialized weight broadcast in {format_time(time.perf_counter() - t0)}")
+        return sender
 
-    if parallel_dims.cp_enabled:
-        setup_context_parallel(model, config.model, parallel_dims)
+    # On a large Slurm resume the NCCL rendezvous would otherwise serialize
+    # DCP loading behind vLLM model loading, warmup and graph capture.
+    resume_ready = None
+    if not config.data.fake and config.weight_broadcast.type == "nccl":
+        resume_ready = get_resume_ready_path(config.output_dir, checkpoint_step)
+    weight_sender = initialize_sender() if resume_ready is None else None
+
+    cp_group = setup_context_parallel(model, config.model, parallel_dims) if parallel_dims.cp_enabled else None
 
     # Fresh adapter init after FSDP materialization (the pretrained checkpoint
     # carries no adapter weights); a checkpoint resume below overwrites it.
@@ -202,27 +256,22 @@ def train(config: TrainerConfig):
     # Optionally, resume training from a checkpoint
     progress = Progress()
     if checkpoint_step is not None:
-        resume_dir = config.resume.dir if config.resume else None
-        ckpt_manager.load(
-            checkpoint_step,
-            model,
-            [optimizer],
-            scheduler,
-            progress,
-            path=resume_dir / "trainer" if resume_dir is not None else None,
-        )
-        rescale_learning_rate(optimizer, scheduler, config.optim.lr)
-        if config.optim.type == "adamw":
-            restore_adam_eps(optimizer, config.optim.eps)
-            logger.info(f"Adam eps set to {config.optim.eps:g} after checkpoint load")
-        # The checkpoint finished step ``checkpoint_step``; resume training at the next step.
-        progress.step += 1
+        logger.info(f"Restoring training checkpoint at step {checkpoint_step}")
+        t0 = time.perf_counter()
+        progress = restore_rl_checkpoint(config, ckpt_manager, checkpoint_step, model, optimizer, scheduler)
+        logger.info(f"Restored training checkpoint in {format_time(time.perf_counter() - t0)}")
         logger.info(
             f"Resuming from step {checkpoint_step} "
             f"(total_tokens={progress.total_tokens}, total_samples={progress.total_samples})"
         )
     else:
         logger.info("Starting from scratch")
+
+    if resume_ready is not None:
+        if world.is_master:
+            resume_ready.parent.mkdir(parents=True, exist_ok=True)
+            resume_ready.touch()
+        weight_sender = initialize_sender()
 
     # Set up the data loader (Optionally, use a fake data loader for debugging)
     logger.info(f"Initializing data loader ({config.data})")
@@ -244,6 +293,12 @@ def train(config: TrainerConfig):
 
     gc_handler = GarbageCollection(config.gc.interval) if config.gc else None
     bf16_rounding = StochasticBF16Rounding(model) if config.optim.stochastic_round_bf16 else None
+    trim_process_memory()
+    local_node_rss, max_node_rss, max_node_idx = get_node_host_rss_gib(world)
+    logger.info(
+        f"Startup host RSS: local_node={local_node_rss:.1f} GiB | "
+        f"max_node={max_node_rss:.1f} GiB (node {max_node_idx})"
+    )
 
     logger.info(f"Starting training loop (max_steps={config.max_steps or 'infinite'})")
     maybe_record_function = nullcontext
@@ -298,14 +353,15 @@ def train(config: TrainerConfig):
             memory_profiler = MemoryProfiler(progress.step, config.memory_profiler_path)
 
         forward_backward_start_time = time.perf_counter()
-        seq_len = micro_batches[0]["input_ids"].shape[1]
 
-        # Normalize each loss component by its own global (dp_cp) token count, so every rank
-        # divides by the same denominator. With a per-rank denominator, ranks with fewer loss
-        # tokens implicitly upweight their per-token gradient contribution after FSDP averaging.
-        # FSDP's per-rank divide is undone after the microbatch loop via
-        # fsdp_gradient_divide_factor. One batched collective keeps every rank issuing the same
-        # op regardless of which components its samples carry.
+        # Each loss component c (rl, ce, ref_kl) is normalized by its global count N_c. A per-rank
+        # count would upweight ranks with fewer tokens after FSDP averaging. One batched collective
+        # keeps every rank issuing the same op. To keep activation gradients independent of batch
+        # size (preventing bf16 underflow on MoE expert backward), we defer division by max_scale
+        # until after backward, once per optimizer step:
+        #   max_scale = max_c N_c
+        #   backward on sum_c L_c * max_scale / N_c
+        #   grads *= grad_scale = fsdp_gradient_divide_factor / max_scale
         local_rl_scale = 0
         local_ce_scale = 0
         local_ref_kl_scale = 0
@@ -317,15 +373,25 @@ def train(config: TrainerConfig):
                 local_ce_scale += int((micro_batch["ce_weights"] != 0).sum())
             if micro_batch["ref_kl_weights"] is not None:
                 local_ref_kl_scale += int((micro_batch["ref_kl_weights"] != 0).sum())
+        # Packed sequences and DP ranks can all have different lengths. Reuse
+        # the normalization collective for measured token and attention work.
+        local_tokens = sum(mb["input_ids"].numel() for mb in micro_batches)
+        local_squared = sum(n * n for mb in micro_batches for n in mb["sequence_lengths"])
         global_scales = torch.tensor(
-            [local_rl_scale, local_ce_scale, local_ref_kl_scale], dtype=torch.int64, device="cuda"
+            [local_rl_scale, local_ce_scale, local_ref_kl_scale, local_tokens, local_squared],
+            dtype=torch.int64,
+            device="cuda",
         )
         dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
         dist.all_reduce(global_scales, op=dist.ReduceOp.SUM, group=dp_cp_group)
-        rl_scale, ce_scale, ref_kl_scale = (max(scale, 1) for scale in global_scales.tolist())
+        rl_scale, ce_scale, ref_kl_scale, cp_tokens, cp_squared = global_scales.tolist()
+        rl_scale, ce_scale, ref_kl_scale = (max(scale, 1) for scale in (rl_scale, ce_scale, ref_kl_scale))
+        max_scale = max(rl_scale, ce_scale, ref_kl_scale)
+        grad_scale = parallel_dims.fsdp_gradient_divide_factor / max_scale
+        rl_scale, ce_scale, ref_kl_scale = (scale / max_scale for scale in (rl_scale, ce_scale, ref_kl_scale))
         prepare_gradient_offload(
             gradient_manager,
-            parallel_dims.fsdp_gradient_divide_factor,
+            grad_scale,
             overlap_optimizer=True,
         )
 
@@ -333,7 +399,6 @@ def train(config: TrainerConfig):
         tensors = Tensors()  # Used to accumulate tensor statistics across micro-batches and ranks for logging
         cp_enabled = parallel_dims.cp_enabled
         cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if cp_enabled else 0
-        cp_group = parallel_dims.world_mesh["cp"].get_group() if cp_enabled else None
         cp_size = parallel_dims.cp
 
         for micro_step, micro_batch in enumerate(micro_batches):
@@ -535,10 +600,12 @@ def train(config: TrainerConfig):
             # Add relevant tensors to tensor dict for logging purposes
             entropy = out["entropy"][loss_mask].detach().to("cpu")
             tensors["entropy/all"].append(entropy)
-            tensors["loss"].append(loss.detach().to("cpu").unsqueeze(0))
+            # The backward loss is max_scale times the normalized loss.
+            tensors["loss"].append((loss.detach() / max_scale).to("cpu").unsqueeze(0))
 
             env_names = micro_batch["env_names"]
-            masked_env_names = [env_name for env_name, keep in zip(env_names, loss_mask.flatten().tolist()) if keep]
+            cpu_mask = micro_batch["loss_mask"].flatten().tolist()
+            masked_env_names = [env_name for env_name, keep in zip(env_names, cpu_mask, strict=True) if keep]
             env_to_indices: dict[str, list[int]] = {}
             for idx, env_name in enumerate(masked_env_names):
                 env_to_indices.setdefault(env_name, []).append(idx)
@@ -563,12 +630,14 @@ def train(config: TrainerConfig):
                     _, _, mismatch_kl = compute_importance_ratio_and_mismatch_kl(out["logprobs"], inference_logprobs)
                 mismatch_kl = mismatch_kl[mismatch_mask].detach().to("cpu")
                 tensors["mismatch_kl/all"].append(mismatch_kl)
-                mismatch_env_names = [
-                    env_name for env_name, keep in zip(env_names, mismatch_mask.flatten().tolist()) if keep
-                ]
-                mismatch_env_to_indices: dict[str, list[int]] = {}
-                for idx, env_name in enumerate(mismatch_env_names):
-                    mismatch_env_to_indices.setdefault(env_name, []).append(idx)
+                mismatch_env_to_indices = env_to_indices
+                if mismatch_mask is not loss_mask:
+                    mismatch_env_to_indices = {}
+                    mismatch_env_names = (
+                        name for name, keep in zip(env_names, mismatch_mask.flatten().tolist(), strict=True) if keep
+                    )
+                    for idx, env_name in enumerate(mismatch_env_names):
+                        mismatch_env_to_indices.setdefault(env_name, []).append(idx)
                 for env_name, indices in mismatch_env_to_indices.items():
                     tensors[f"mismatch_kl/{env_name}"].append(mismatch_kl[indices])
 
@@ -595,11 +664,12 @@ def train(config: TrainerConfig):
             logger.debug(micro_step_message)
 
         annotation_writer.flush()
+        del micro_batches
 
-        # compute_loss already divided by the global token count. Undo FSDP's per-rank averaging
-        # across dp_cp so the final gradient is the true per-token mean over the global batch.
+        # Divide by max_scale and undo FSDP's per-rank averaging across dp_cp so the final
+        # gradient is the true per-token mean over the global batch.
         if gradient_manager is None:
-            scale_gradients_(None, model, parallel_dims.fsdp_gradient_divide_factor)
+            scale_gradients_(None, model, grad_scale)
 
         # Optionally, clip the gradients
         grad_norm: torch.Tensor | None = None
@@ -617,6 +687,11 @@ def train(config: TrainerConfig):
 
         current_lr = optimizer.param_groups[0]["lr"]
         forward_backward_time = time.perf_counter() - forward_backward_start_time
+        # Include the completed update in periodic as well as final checkpoints.
+        # Each CP rank saw the same unsharded inputs before setup_cp_params.
+        num_tokens = cp_tokens // cp_size
+        progress.total_tokens += num_tokens
+        progress.total_samples += batch_size
 
         # Broadcast the model just produced (policy v{progress.step}). The final
         # broadcast keeps inference synchronized with the completed trainer.
@@ -633,6 +708,7 @@ def train(config: TrainerConfig):
             # once its block is freed under it.
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
+            trim_process_memory()
             weight_sender.broadcast(model, step=progress.step)
             broadcast_weights_time = time.perf_counter() - broadcast_weights_start_time
 
@@ -643,12 +719,20 @@ def train(config: TrainerConfig):
             and not is_last_step
             and progress.step % config.ckpt.interval == 0
         ):
-            logger.info(f"Saving checkpoint at step {progress.step}")
+            _, pre_ckpt_max_rss, pre_ckpt_node = get_node_host_rss_gib(world)
+            logger.info(
+                f"Saving checkpoint at step {progress.step} "
+                f"(pre-ckpt max host RSS={pre_ckpt_max_rss:.1f} GiB on node {pre_ckpt_node})"
+            )
             save_ckpt_start_time = time.perf_counter()
             ckpt_manager.save(progress.step, model, [optimizer], scheduler, progress)
             save_ckpt_time = time.perf_counter() - save_ckpt_start_time
 
             ckpt_manager.maybe_clean()
+            _, post_ckpt_max_rss, post_ckpt_node = get_node_host_rss_gib(world)
+            logger.info(
+                f"Post-checkpoint max host RSS={post_ckpt_max_rss:.1f} GiB on node {post_ckpt_node}"
+            )
         else:
             save_ckpt_time = 0
 
@@ -657,16 +741,13 @@ def train(config: TrainerConfig):
             memory_profiler.step()
 
         # Synchronize the tensor metrics across all steps and ranks
-        tensor_stats = tensors.compute_stats()
+        score_cp = (cp_rank, cp_size) if cp_enabled and config.loss.type == "score_centering" else None
+        tensor_stats = tensors.compute_stats(summarize_rl_tokens=True, score_cp=score_cp)
 
         # Compute step metrics
-        num_local_tokens = seq_len * batch_size
-        num_tokens = parallel_dims.get_mesh("dp").size() * num_local_tokens
-        progress.total_tokens += num_tokens
-        progress.total_samples += batch_size
-        perf_counter = get_perf_counter(model, seq_len)
+        perf_counter = get_perf_counter(model, config.model.seq_len)
         throughput = perf_counter.get_step_tokens_per_second(num_tokens, forward_backward_time)
-        mfu = perf_counter.get_step_mfu(num_tokens, forward_backward_time)
+        mfu = perf_counter.get_step_mfu(num_tokens, forward_backward_time, sum_squared_seqlens=cp_squared // cp_size)
         peak_memory = torch.cuda.max_memory_reserved() / 1024**3  # GiB
         max_peak_memory = max(max_peak_memory, peak_memory)
 
@@ -679,12 +760,18 @@ def train(config: TrainerConfig):
                 f"{format_time(active_step_time)} active step time. Train-inference compute is imbalanced; "
                 "add more inference nodes."
             )
+        # Reclaim cyclic garbage and trim glibc arenas once per step (synchronized
+        # across ranks so no rank stalls mid-step on automatic GC).
+        del tensors
+        trim_process_memory()
+        local_node_rss, max_node_rss, max_node_idx = get_node_host_rss_gib(world)
+
         step_message = f"Step {progress.step} | {format_time(step_time):>7} | Loss {tensor_stats['loss/mean']:.4f} | Entropy {tensor_stats['entropy/all/mean']:.4f}"
         if "mismatch_kl/all/mean" in tensor_stats:
             step_message += f" | Mismatch KL {tensor_stats['mismatch_kl/all/mean']:.4f}"
         if grad_norm is not None:
             step_message += f" | Grad. Norm {grad_norm:.4f}"
-        step_message += f" | LR {current_lr:.2e} | Throughput {throughput:.0f} tokens/s | MFU {mfu:.1f}% | Peak Mem. {peak_memory:.1f} GiB"
+        step_message += f" | LR {current_lr:.2e} | Throughput {throughput:.0f} tokens/s | MFU {mfu:.1f}% | Peak Mem. {peak_memory:.1f} GiB | Host RSS {max_node_rss:.1f} GiB (n{max_node_idx})"
         if "max_vio/mean" in tensor_stats:
             step_message += f" | Max Vio {tensor_stats['max_vio/mean']:.4f}"
         if "routing_confidence/mean" in tensor_stats:
@@ -697,6 +784,8 @@ def train(config: TrainerConfig):
             "perf/throughput_per_gpu": throughput / world.world_size,
             "perf/mfu": mfu,
             "perf/peak_memory": peak_memory,
+            "perf/host_rss_gib_local_node": local_node_rss,
+            "perf/host_rss_gib_max_node": max_node_rss,
             "step": progress.step,
         }
         asyncio.run(monitors.log(perf_metrics, step=progress.step))

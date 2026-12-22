@@ -11,15 +11,13 @@ os.environ.setdefault("USE_HUB_KERNELS", "NO")
 import torch
 import torch._dynamo
 import torch.nn as nn
-from huggingface_hub import snapshot_download
 from jaxtyping import Int
 from torch import Tensor
 from torch.distributed.checkpoint.hf_storage import HuggingFaceStorageReader
 from torch.distributed.checkpoint.state_dict_loader import load as dcp_load
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule, MixedPrecisionPolicy, OffloadPolicy, fully_shard
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, GenerationConfig, PretrainedConfig
-from transformers.tokenization_utils import PreTrainedTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, GenerationConfig, PretrainedConfig
 from transformers.utils.import_utils import is_flash_attn_3_available
 
 from prime_rl.configs.trainer import (
@@ -28,7 +26,6 @@ from prime_rl.configs.trainer import (
     FP8Config,
     ModelConfig,
     MXFP8Config,
-    TokenizerConfig,
 )
 from prime_rl.trainer.activation_checkpointing import get_activation_checkpoint_wrapper
 from prime_rl.trainer.lora import apply_lora_to_model, freeze_all_except_lora_and_specified, strip_lora_from_state_dict
@@ -54,8 +51,10 @@ from prime_rl.trainer.models.layers.moe import MoE, TokenChoiceTopKRouter
 from prime_rl.trainer.moe_runtime import configure_moe_runtime
 from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.trainer.world import get_world
-from prime_rl.utils.chat_template import ensure_tokenizer_pad_token
 from prime_rl.utils.logger import get_logger
+from prime_rl.utils.model_loading import pre_download_model as pre_download_model
+from prime_rl.utils.model_loading import resolve_model_snapshot
+from prime_rl.utils.model_loading import setup_tokenizer as setup_tokenizer
 from prime_rl.utils.utils import format_time
 from prime_rl.utils.vlm import get_language_model, get_vision_encoder, is_vlm_architecture
 from prime_rl.utils.weights import (
@@ -63,81 +62,6 @@ from prime_rl.utils.weights import (
     load_state_dict_keys,
     save_state_dict,
 )
-
-
-def _snapshot_download_max_workers() -> int:
-    value = os.environ.get("PRIME_RL_HF_SNAPSHOT_MAX_WORKERS")
-    if value is None:
-        return 8
-    try:
-        return max(1, int(value))
-    except ValueError:
-        get_logger().warning(f"Invalid PRIME_RL_HF_SNAPSHOT_MAX_WORKERS={value!r}; using 8")
-        return 8
-
-
-def _resolve_model_snapshot(model_name: str) -> Path:
-    if Path(model_name).exists():
-        return Path(model_name)
-
-    dist_ready = torch.distributed.is_available() and torch.distributed.is_initialized()
-    if not dist_ready:
-        return Path(
-            snapshot_download(
-                repo_id=model_name,
-                repo_type="model",
-                max_workers=_snapshot_download_max_workers(),
-            )
-        )
-
-    world = get_world()
-    leader_error: Exception | None = None
-    if world.is_master:
-        try:
-            snapshot_path = Path(
-                snapshot_download(
-                    repo_id=model_name,
-                    repo_type="model",
-                    max_workers=_snapshot_download_max_workers(),
-                )
-            )
-        except Exception as exc:
-            leader_error = exc
-    try:
-        torch.distributed.barrier()
-    except Exception:
-        if leader_error is not None:
-            raise leader_error
-        raise
-    if leader_error is not None:
-        raise leader_error
-    if world.is_master:
-        return snapshot_path
-
-    return Path(snapshot_download(repo_id=model_name, repo_type="model", local_files_only=True))
-
-
-def pre_download_model(model_name: str, *, skip_weights: bool = False) -> None:
-    """Pre-download model from HuggingFace Hub so all nodes have cached weights before training.
-
-    With ``skip_weights`` (random-init debug runs), only config and tokenizer files are fetched.
-    """
-    if Path(model_name).exists():
-        get_logger().info(f"Model {model_name} found at local path, skipping download")
-        return
-    t0 = time.perf_counter()
-    if skip_weights:
-        get_logger().info(f"Pre-downloading config and tokenizer for {model_name} (random init, skipping weights)")
-        path = snapshot_download(
-            repo_id=model_name, repo_type="model", allow_patterns=["*.json", "*.txt", "tokenizer*", "*.jinja"]
-        )
-    else:
-        get_logger().info(f"Pre-downloading model {model_name}")
-        path = _resolve_model_snapshot(model_name)
-    get_logger().debug(
-        f"Finished pre-downloading model {model_name} to {path} in {format_time(time.perf_counter() - t0)}"
-    )
-
 
 # Add filter to the standard logging module for transformers.modeling_utils to supress the
 # flash attention dtype warnings since FSDP is used to handle mixed precision.
@@ -485,23 +409,6 @@ def get_model(
     return model
 
 
-def setup_tokenizer(config: TokenizerConfig) -> PreTrainedTokenizer:
-    logger = get_logger()
-    tokenizer = AutoTokenizer.from_pretrained(config.name, trust_remote_code=config.trust_remote_code)
-    if config.chat_template is not None:
-        path = Path(config.chat_template)
-        if path.is_file():
-            logger.info(f"Loading custom chat template from file: {path}")
-            tokenizer.chat_template = path.read_text()
-            logger.debug(f"Chat template content:\n{tokenizer.chat_template}")
-        else:
-            logger.info("Using inline custom chat template")
-            tokenizer.chat_template = config.chat_template
-    ensure_tokenizer_pad_token(tokenizer)
-
-    return tokenizer
-
-
 def setup_processor(config: ModelConfig):
     """Load an ``AutoProcessor`` for VLM models. Returns ``None`` for text-only models."""
     from transformers import AutoProcessor
@@ -690,7 +597,7 @@ def load_dcp_from_hf(model: nn.Module, config: ModelConfig, parallel_dims: Paral
         return
 
     if not Path(config.name).exists():
-        snapshot_path = _resolve_model_snapshot(config.name)
+        snapshot_path = resolve_model_snapshot(config.name)
     else:
         logger.info(
             f"Loading model weights from path {config.name}, skipping snapshot download. If this is not expected, please remove the directory {config.name} and run again"

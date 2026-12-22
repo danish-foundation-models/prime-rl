@@ -150,8 +150,7 @@ def train(config: SFTConfig):
         if isinstance(module, FusedOutputLinear):
             module.compute_entropy = False
 
-    if parallel_dims.cp_enabled:
-        setup_context_parallel(model, config.model, parallel_dims)
+    cp_group = setup_context_parallel(model, config.model, parallel_dims) if parallel_dims.cp_enabled else None
 
     if config.model.lora is not None:
         get_lora_state().reset_adapter_parameters()
@@ -244,7 +243,6 @@ def train(config: SFTConfig):
 
     cp_enabled = parallel_dims.cp_enabled
     cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if cp_enabled else 0
-    cp_group = parallel_dims.world_mesh["cp"].get_group() if cp_enabled else None
     dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
     cp_size = parallel_dims.cp
 

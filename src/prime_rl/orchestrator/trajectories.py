@@ -15,6 +15,7 @@ the images it introduced (`branch.multi_modal_data`), rebuilt here into the flat
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 
 import numpy as np
@@ -133,31 +134,59 @@ def _loss_weights(branch: vf.Branch, name: str, trained_nodes: set[int]) -> list
     return weights if any(weights) else None
 
 
-def _encode_sampler_topk(branch):
-    nodes = [n for n in branch.nodes if n.sampler_topk_ids is not None]
-    if not nodes:
-        return None, None
-    k = nodes[0].sampler_topk_ids.shape[1]
-    all_ids, all_logps = [], []
+def _encode_sampler_topk(branch, *, compact: bool = False):
+    head = next((node.sampler_topk_ids for node in branch.nodes if node.sampler_topk_ids is not None), None)
+    if head is None:
+        if any(node.sampler_topk_logprobs is not None for node in branch.nodes):
+            raise ValueError("Sampler probabilities without token IDs")
+        return None, None, None
+    if head.ndim != 2 or not head.shape[1]:
+        raise ValueError("Invalid sampler top-k shape in trace")
+    k = head.shape[1]
+    # Track evidence by the renderer's original token offsets. Loss masking
+    # can change later, so reconstructing offsets from the loss mask is unsafe.
+    parts = []
+    offset = 0
     for node in branch.nodes:
-        ids = np.full((len(node.token_ids), k), -1, dtype=np.int32)
-        logps = np.zeros(ids.shape, dtype=np.float32)
+        end = offset + len(node.token_ids)
         if node.sampler_topk_ids is not None:
+            mask = np.asarray(node.mask, dtype=bool)
             if (
-                node.sampler_topk_ids.shape != (sum(node.mask), k)
+                mask.shape != (len(node.token_ids),)
+                or node.sampler_topk_ids.shape != (np.count_nonzero(mask), k)
+                or node.sampler_topk_logprobs is None
                 or node.sampler_topk_logprobs.shape != node.sampler_topk_ids.shape
             ):
                 raise ValueError("Misaligned sampler top-k evidence in trace")
-            ids[np.asarray(node.mask)] = node.sampler_topk_ids
-            logps[np.asarray(node.mask)] = node.sampler_topk_logprobs
-        all_ids.append(ids)
-        all_logps.append(logps)
-
-    def encode(parts):
-        a = np.concatenate(parts)
-        return EncodedTensor(dtype=str(a.dtype), shape=list(a.shape), data=a.tobytes())
-
-    return encode(all_ids), encode(all_logps)
+            parts.append((offset, mask, node.sampler_topk_ids, node.sampler_topk_logprobs))
+        elif node.sampler_topk_logprobs is not None:
+            raise ValueError("Sampler probabilities without token IDs")
+        offset = end
+    if compact:
+        rows = sum(len(a) for _, _, a, _ in parts)
+        positions = np.empty(rows, dtype=np.int32)
+        ids = np.empty((rows, k), dtype=np.int32)
+        logps = np.empty((rows, k), dtype=np.float32)
+        cursor = 0
+        for start, mask, a, b in parts:
+            end = cursor + len(a)
+            positions[cursor:end] = start + np.flatnonzero(mask)
+            ids[cursor:end] = a
+            logps[cursor:end] = b
+            cursor = end
+    else:
+        rows = offset
+        positions = None
+        ids = np.full((rows, k), -1, dtype=np.int32)
+        logps = np.zeros((rows, k), dtype=np.float32)
+        for start, mask, a, b in parts:
+            ids[start : start + len(mask)][mask] = a
+            logps[start : start + len(mask)][mask] = b
+    return (
+        EncodedTensor(dtype="int32", shape=[rows, k], data=ids.tobytes()),
+        EncodedTensor(dtype="float32", shape=[rows, k], data=logps.tobytes()),
+        positions.tobytes() if positions is not None else None,
+    )
 
 
 def trace_to_samples(trace: vf.Trace, *, env_name: str = "") -> list[TrainingSample]:
@@ -180,7 +209,9 @@ def trace_to_samples(trace: vf.Trace, *, env_name: str = "") -> list[TrainingSam
         mmd = branch.multi_modal_data
         if mmd is not None:
             mm_kwargs = _encode_mm_kwargs(mmd.mm_items)
-        sampler_ids, sampler_logps = _encode_sampler_topk(branch)
+        sampler_ids, sampler_logps, sampler_positions = _encode_sampler_topk(
+            branch, compact=os.getenv("PRIME_RL_COMPACT_TOPK") == "1"
+        )
         samples.append(
             TrainingSample(
                 token_ids=token_ids,
@@ -201,6 +232,7 @@ def trace_to_samples(trace: vf.Trace, *, env_name: str = "") -> list[TrainingSam
                 branch_index=branch.index,
                 sampler_topk_ids=sampler_ids,
                 sampler_topk_logprobs=sampler_logps,
+                sampler_topk_positions=sampler_positions,
             )
         )
     if not samples:

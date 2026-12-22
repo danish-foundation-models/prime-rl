@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import math
 import sys
 import time
 from collections import defaultdict
@@ -42,9 +43,16 @@ def send_weights(comm, model):
         for key, filename in layers[layer]:
             by_file[filename].append(key)
         for filename, keys in by_file.items():
-            with safe_open(model / filename, framework="pt", device="cpu") as f:
-                for key in keys:
-                    state[key] = f.get_tensor(key).cuda()
+            # The sender simulates an in-memory trainer. Do the disk I/O
+            # before DMA so a GPU copy cannot fault through a Lustre mmap
+            # one page at a time. Keep only the current layer on device.
+            with safe_open(model / filename, framework="pt", device="cpu", backend="pread") as f:
+                # Read adjacent expert tensors in storage order, preserving
+                # the checkpoint's original iteration order on the wire.
+                wanted = set(keys)
+                cpu = {key: f.get_tensor(key) for key in f.offset_keys() if key in wanted}
+                state.update((key, cpu[key].cuda(non_blocking=True)) for key in keys)
+                del cpu
         broadcast_state_dict(state, comm)
         torch.cuda.synchronize()
         del state
@@ -72,6 +80,7 @@ async def main(args):
         else:
             raise TimeoutError("Inference readiness")
         record("ready")
+
         async def post(path, body):
             r = await client.post(path, json=body)
             r.raise_for_status()
@@ -129,7 +138,7 @@ async def main(args):
         async def generate(i, count, salt=None):
             # Exact token counts without tokenization overhead; distinct prompts.
             prompt = [1000 + i] + [1000 + j % 3000 for j in range(131072 - count - 17)]
-            return await post(
+            result = await post(
                 "/v1/completions",
                 {
                     "model": str(args.model),
@@ -138,13 +147,39 @@ async def main(args):
                     "max_tokens": count,
                     "ignore_eos": True,
                     "cache_salt": salt,
+                    **({"return_token_ids": True, "logprobs": 1} if salt is not None else {}),
                 },
             )
+            # Retain exact output evidence without repeating a 128K input.
+            if salt is not None:
+                result["choices"][0].pop("prompt_token_ids", None)
+            return result
+
+        def verify_control(stage, response, reference=None):
+            choice = response["choices"][0]
+            ids = choice["token_ids"]
+            scores = choice["logprobs"]["token_logprobs"]
+            if (
+                response["usage"]["completion_tokens"] != 32
+                or len(ids) != 32
+                or len(scores) != 32
+                or not all(value is not None and math.isfinite(value) for value in scores)
+            ):
+                raise RuntimeError(f"{stage} expected 32 token IDs with finite logprobs")
+            if reference is None:
+                record(stage, usage=response["usage"])
+                return
+            expected = reference["choices"][0]
+            match = ids == expected["token_ids"]
+            previous = expected["logprobs"]["token_logprobs"]
+            delta = max(abs(a - b) for a, b in zip(scores, previous, strict=True))
+            record(stage, usage=response["usage"], token_match=match, max_logprob_delta=delta)
+            if not match or delta or choice["text"] != expected["text"]:
+                raise RuntimeError(f"{stage} greedy token or logprob mismatch after identical reload")
 
         before = await generate(0, 32, "initial-policy")
         (args.output / "generation-initial.json").write_text(json.dumps(before, indent=2))
-        assert before["usage"]["completion_tokens"] == 32
-        record("single_128k_initial", usage=before["usage"])
+        verify_control("single_128k_initial", before)
 
         async def reload_weights(label):
             await post("/pause", {})
@@ -158,10 +193,7 @@ async def main(args):
         await reload_weights("empty_cache_reload")
         first_reload = await generate(0, 32, "first-reload")
         (args.output / "generation-first-reload.json").write_text(json.dumps(first_reload, indent=2))
-        assert first_reload["choices"][0]["text"] == before["choices"][0]["text"], (
-            "Initial-policy output changed after identical reload"
-        )
-        record("single_128k_first_reload", usage=first_reload["usage"])
+        verify_control("single_128k_first_reload", first_reload, before)
 
         concurrency = max(2, int(args.cache_gib * 1024 / 552) - 1)
         tasks = [asyncio.create_task(generate(i + 1, 4096)) for i in range(concurrency)]
@@ -209,11 +241,7 @@ async def main(args):
             raise RuntimeError("Stress requests did not drain before isolated comparison")
         after = await generate(0, 32, "occupied-reload")
         (args.output / "generation-occupied-reload.json").write_text(json.dumps(after, indent=2))
-        assert after["usage"]["completion_tokens"] == 32
-        assert after["choices"][0]["text"] == before["choices"][0]["text"], (
-            "Greedy output changed after identical reload"
-        )
-        record("single_128k_after", usage=after["usage"])
+        verify_control("single_128k_after", after, before)
         report["passed"] = True
         record("passed")
         (args.output / "done").write_text("passed\n")

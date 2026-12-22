@@ -22,8 +22,8 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from collections import Counter
 import uuid
+from collections import Counter
 from typing import TYPE_CHECKING
 
 import verifiers.v1 as vf
@@ -46,6 +46,7 @@ from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMetrics, Disp
 from prime_rl.orchestrator.envs import EvalEnvs, TrainEnvs
 from prime_rl.orchestrator.eval_sink import EvalSink
 from prime_rl.orchestrator.eval_source import EvalSource
+from prime_rl.orchestrator.image_prefetch import ImagePrefetcher
 from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
 from prime_rl.orchestrator.loop_annotations import annotate_episode
 from prime_rl.orchestrator.metrics import TrainEpisodes, dispatch_failure_metrics
@@ -55,7 +56,7 @@ from prime_rl.orchestrator.patches import (
     monkey_patch_oai_iterable_types,
 )
 from prime_rl.orchestrator.periodic_logger import PeriodicLogger
-from prime_rl.orchestrator.train_sink import TrainSink
+from prime_rl.orchestrator.train_sink import TrainSink, check_step_stall
 from prime_rl.orchestrator.train_source import TrainSource
 from prime_rl.orchestrator.types import (
     DispatchFailure,
@@ -69,19 +70,19 @@ from prime_rl.orchestrator.utils import (
     episode_group_id,
     episode_staleness,
     eval_work,
+    get_process_rss_gib,
     intercept_vf_logging,
     set_default_executor,
     trim_process_memory,
 )
-from prime_rl.orchestrator.image_prefetch import ImagePrefetcher
 from prime_rl.orchestrator.watcher import WeightWatcher
-from prime_rl.trainer.model import setup_tokenizer
 from prime_rl.transports.batch import setup_batch_sender
 from prime_rl.transports.weights import WeightReceiver, setup_weight_receiver
 from prime_rl.utils.async_utils import EventLoopLagMonitor, EventLoopLagStats, EventLoopStallWatchdog, safe_cancel
 from prime_rl.utils.heartbeat import Heartbeat
 from prime_rl.utils.logger import format_time, get_logger, setup_logger
-from prime_rl.utils.pathing import get_broadcast_dir
+from prime_rl.utils.model_loading import setup_tokenizer
+from prime_rl.utils.pathing import get_broadcast_dir, get_resume_ready_path, wait_for_path
 from prime_rl.utils.utils import clean_exit, resolve_latest_ckpt_step
 
 monkey_patch_oai_iterable_types()
@@ -164,6 +165,9 @@ class Orchestrator:
         # Previous ``TrainBatch`` arrival timestamp; reset every ship so
         # ``step_time`` in the success log is real sink-to-sink cycle time
         self.last_batch_at = None
+        # Last time a real training step shipped (or loop start); drives the step-stall watchdog.
+        self.last_step_progress_at: float | None = None
+        self._steps_completed_in_run = 0
         # Trigger timestamps so eval success logs can report epoch duration
         self.eval_triggered_at = {}
         self.consecutive_empty_batches = 0
@@ -283,6 +287,13 @@ class Orchestrator:
             t0 = time.perf_counter()
             await self.admin_plane.wait_for_ready(config.model.name)
             get_logger().success(f"Policy inference pool ready after {format_time(time.perf_counter() - t0)}")
+            if config.weight_broadcast.type == "nccl":
+                resume_ready = get_resume_ready_path(config.output_dir, self.resume_step)
+                if resume_ready is not None:
+                    # Do not pause engines or start worker RPCs while the trainer
+                    # is still restoring its checkpoint. Policy sync below is mandatory.
+                    get_logger().info(f"Waiting for trainer checkpoint restore at step {self.resume_step}")
+                    await asyncio.wait_for(wait_for_path(resume_ready), timeout=config.weight_broadcast.timeout)
             get_logger().info(f"Initializing weight broadcast ({config.weight_broadcast})")
             t0 = time.perf_counter()
             # A LoRA run's adapter is registered under the base model name: the
@@ -362,6 +373,7 @@ class Orchestrator:
                 max_oversampling=config.concurrency.scheduler_max_oversampling,
                 acceptance_floor=config.concurrency.scheduler_acceptance_floor,
                 inventory_factor=config.concurrency.scheduler_inventory_factor,
+                refill_groups=config.concurrency.scheduler_refill_groups,
                 rebalance_on_resume=config.concurrency.rebalance_on_resume,
             )
         self.train_source = await asyncio.to_thread(
@@ -428,10 +440,10 @@ class Orchestrator:
             on_load=self.concurrency.observe,
             log_metrics=config.collect_inference_metrics,
         )
-        await self.inference_metrics.start()
         # One awaited scrape so the concurrency controller derives (and logs) its
         # initial limit before the loop-start line; failures are tolerated.
         await self.inference_metrics.probe()
+        await self.inference_metrics.start()
         self.train_sink = TrainSink(
             config,
             tokenizer=self.tokenizer,
@@ -441,6 +453,7 @@ class Orchestrator:
             token_batch_size=config.token_batch_size,
             on_result=self.train_source.on_result,
         )
+        self.train_sink.on_infra_outcome = self.concurrency.record_infra_outcome
 
         self.train_sink.scheduler = self.train_source.scheduler
 
@@ -458,6 +471,7 @@ class Orchestrator:
             metric_keys=[
                 *list(self.dispatcher.gauges().keys()),
                 *list(self.concurrency.gauges().keys()),
+                *self.inference_metrics.prompt_metric_keys,
                 *DispatcherMetrics.drain_keys(
                     train_envs={e.name for e in self.train_envs},
                     eval_envs={e.name for e in self.eval_envs} if self.eval_envs is not None else set(),
@@ -507,10 +521,15 @@ class Orchestrator:
             asyncio.create_task(self.watcher.start(), name="watcher"),
         ]
         if self.image_prefetcher is not None:
-            self.component_tasks.append(asyncio.create_task(self.image_prefetcher.run(), name="image_prefetch"))
+            if self.image_prefetcher.env_names:
+                self.component_tasks.append(asyncio.create_task(self.image_prefetcher.run(), name="image_prefetch"))
+            else:
+                get_logger().info("Image prefetch has no train envs that name gateway images")
 
         # Anchor step-time clock so the first step measures startup → first batch
-        self.last_batch_at = time.perf_counter()
+        now = time.perf_counter()
+        self.last_batch_at = now
+        self.last_step_progress_at = now
 
         # ``clean_exit`` stays False if ``main_loop`` raises (signal-driven
         # CancelledError, KeyboardInterrupt, or a real error), so the teardown
@@ -518,7 +537,6 @@ class Orchestrator:
         clean_exit = False
         try:
             await self.main_loop()
-            await self.wait_for_final_broadcast()
             clean_exit = True
         finally:
             elapsed = format_time(time.perf_counter() - start_time)
@@ -533,13 +551,8 @@ class Orchestrator:
                 await monitors.finalize()
             else:
                 get_logger().warning(f"Orchestrator interrupted after {elapsed} — forcing cleanup (not a clean exit)")
-            # ``progress.step`` points at the next (unshipped) step; the last finished step is
-            # ``progress.step - 1``. Checkpoint it as ``step_{progress.step - 1}`` (no-op before the
-            # first ship).
-            if self.config.ckpt is not None and self.progress.step > 1:
-                self.progress.step -= 1
-                get_logger().info(f"Saving final checkpoint at step {self.progress.step}")
-                self.ckpt_manager.save(self.progress, self.train_source, step=self.progress.step)
+            # The next batch may already have mutated the sampler. Never
+            # overwrite a shipped step with live state during teardown.
             await self.stop()
             if clean_exit:
                 get_logger().success("Orchestrator finished")
@@ -553,24 +566,26 @@ class Orchestrator:
             return
         get_logger().info(f"Waiting for inference to apply policy v{version} {reason}")
 
-        async def wait() -> None:
-            while self.policy.version < version:
+        # A queued batch still needs a complete trainer update. On LUMI a
+        # single update can exceed the timeout for the transfer itself.
+        timeout = self.config.max_step_stall_seconds or self.config.weight_broadcast.timeout
+        while self.policy.version < version:
+            previous = self.policy.version
+            deadline = time.monotonic() + timeout
+            while self.policy.version == previous:
                 self.version_advanced.clear()
-                if self.policy.version >= version:
-                    return
                 # A dead watcher can never deliver the broadcast — fail out
                 # instead of idling until the timeout.
                 self._raise_if_component_stopped()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(
+                        f"Inference still at policy v{previous} after {timeout}s waiting for v{version} {reason}"
+                    )
                 try:
-                    await asyncio.wait_for(self.version_advanced.wait(), timeout=5)
+                    await asyncio.wait_for(self.version_advanced.wait(), timeout=min(remaining, 5))
                 except asyncio.TimeoutError:
                     pass
-
-        timeout = self.config.weight_broadcast.timeout
-        try:
-            await asyncio.wait_for(wait(), timeout=timeout)
-        except asyncio.TimeoutError:
-            get_logger().warning(f"Inference did not apply policy v{version} within {timeout}s — proceeding anyway")
 
     async def wait_for_final_broadcast(self) -> None:
         """Stay alive for the trainer's last broadcast. Every broadcast is a
@@ -590,7 +605,14 @@ class Orchestrator:
         the result."""
         while not self.stopped.is_set():
             self._raise_if_component_stopped()
+            if not self.draining:
+                self._check_step_stall()
             if self.draining and self.dispatcher.is_idle:
+                # The last update may trigger a final evaluation. Keep the
+                # watcher alive and drain that work before declaring success.
+                await self.wait_for_final_broadcast()
+                if not self.dispatcher.is_idle:
+                    continue
                 get_logger().info("Pipeline drained, exiting main loop")
                 self.stopped.set()
                 break
@@ -646,6 +668,17 @@ class Orchestrator:
             # don't want to ship past ``max_steps``
             if train_batch is not None and not self.draining and not self.stopped.is_set():
                 await self.finalize_train_batch(train_batch)
+
+    def _check_step_stall(self, now: float | None = None) -> float | None:
+        """Return the remaining step budget for blocking operations."""
+        return check_step_stall(
+            last_step_progress_at=self.last_step_progress_at,
+            steps_completed_in_run=self._steps_completed_in_run,
+            next_step=self.progress.step,
+            max_step_stall_seconds=self.config.max_step_stall_seconds,
+            max_first_step_stall_seconds=self.config.max_first_step_stall_seconds,
+            now=now,
+        )
 
     def _raise_if_component_stopped(self) -> None:
         """Propagate unexpected background-component termination to the run."""
@@ -719,7 +752,12 @@ class Orchestrator:
                 self.version_advanced.clear()
                 if self.policy.version >= required_version:
                     break
-                await self.version_advanced.wait()
+                self._raise_if_component_stopped()
+                self._check_step_stall()
+                try:
+                    await asyncio.wait_for(self.version_advanced.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    pass
             self.wait_for_policy_time += time.perf_counter() - hold_start
 
         # The effective (clean, trained-on) subset is logged at ship time as annotation
@@ -728,15 +766,41 @@ class Orchestrator:
         await monitors.log(effective.vf_episodes, step, "train", "effective")
         await monitors.log_annotations(stamp_batch(effective.vf_episodes, step))
 
-        pack_start_time = time.perf_counter()
-        rank_buffers = await self.packer.pack_encoded(batch.samples)
-        pack_time = time.perf_counter() - pack_start_time
-        await self.sender.send_encoded(rank_buffers)
-        self.progress.step += 1
-        self.update_dispatch_gate()
-        # Checkpoint the step we just shipped (resume point: continue at step + 1).
+        # A lost subscriber or a stalled pack worker must not leave the main
+        # loop blocked beyond the original deadline. Never retry a partial send.
+        phase = "packing"
+        deadline = asyncio.timeout(self._check_step_stall())
+        try:
+            async with deadline:
+                pack_start_time = time.perf_counter()
+                rank_buffers = await self.packer.pack_encoded(batch.samples)
+                send_start_time = time.perf_counter()
+                pack_time = send_start_time - pack_start_time
+                phase = "sending"
+                await self.sender.send_encoded(rank_buffers)
+                send_time = time.perf_counter() - send_start_time
+                del rank_buffers
+        except TimeoutError as exc:
+            if not deadline.expired():
+                raise
+            raise RuntimeError(f"Step-stall watchdog tripped while {phase} training batch {step}") from exc
+        # Snapshot the shipped step with its full arrival window. On resume,
+        # the caller advances from the checkpoint step to the next batch.
+        num_tokens = batch.episodes.num_total_tokens
+        num_rollouts = batch.episodes.num_traces
+        group_ids = {episode_group_id(episode) for episode in batch.episodes}
+        group_ids.update(failure.group_id for failure in batch.failures)
+        num_unique_examples = len(group_ids)
+        self.progress.total_tokens += num_tokens
+        self.progress.total_samples += num_rollouts
+        self.progress.total_problems += num_unique_examples
         save_ckpt_time = await self.maybe_save_ckpt(step)
-        trim_process_memory()
+        self.progress.step += 1
+        self._steps_completed_in_run += 1
+        self.last_step_progress_at = time.perf_counter()
+        self.update_dispatch_gate()
+        await asyncio.to_thread(trim_process_memory)
+        orch_rss_gib = get_process_rss_gib()
 
         # Episode metrics over the {agg,<env>} × {all,effective} matrix. ``all`` is the
         # full arrival window; ``effective`` is the exact shipped cohort.
@@ -764,13 +828,8 @@ class Orchestrator:
         # objects). ``num_tokens`` is over the full arrival window; the input/output breakdown is over
         # the effective (shipped) subset, summing the same ``vf.Trace`` token properties the metric
         # matrix reports.
-        num_tokens = batch.episodes.num_total_tokens
         num_input = sum(record.trace.num_input_tokens for record in effective.records)
         num_output = sum(record.trace.num_output_tokens for record in effective.records)
-        num_rollouts = batch.episodes.num_traces
-        group_ids = {episode_group_id(episode) for episode in batch.episodes}
-        group_ids.update(failure.group_id for failure in batch.failures)
-        num_unique_examples = len(group_ids)
         metrics |= {
             "progress/tokens": num_tokens,
             "progress/input_tokens": num_input,
@@ -782,8 +841,10 @@ class Orchestrator:
             "progress/total_tasks": self.progress.total_problems,
             "time/step": step_time,
             "time/pack": pack_time,
+            "time/send_batch": send_time,
             "time/save_ckpt": save_ckpt_time,
             "time/wait_for_policy": self.wait_for_policy_time,
+            "perf/orch_host_rss_gib": orch_rss_gib,
             "step": step,
         }
         # Staleness of the shipped cohort, decomposed into its in-flight and
@@ -845,21 +906,15 @@ class Orchestrator:
         if self.heart is not None:
             self.heart.beat()
 
-        self.progress.total_tokens += num_tokens
-        self.progress.total_samples += num_rollouts
-        self.progress.total_problems += num_unique_examples
-
         self.log_train_batch(batch, step=step, step_time=step_time)
 
-        if config.max_steps is not None and step >= config.max_steps:
-            await self.wait_for_version(step, reason="before shutdown")
         # Drain right after shipping the final batch. Waiting for a further
         # batch to fill would burn inference on data that can never train —
         # and with a tight ``max_off_policy_steps`` it never fills at all (the
         # versions it would need are never broadcast).
         if config.max_steps is not None and step >= config.max_steps:
             await self.start_draining("Shipped the final batch")
-        trim_process_memory()
+        await asyncio.to_thread(trim_process_memory)
 
     async def start_draining(self, reason: str) -> None:
         """Stop scheduling train work and let the pipeline empty; triggered
@@ -953,8 +1008,11 @@ class Orchestrator:
         body = train_batch_part + eval_batch_part + "; " + inflight_part
 
         payload: dict[str, float] = {**disp_gauges, **disp_drain, **watcher_gauges, **self.concurrency.gauges()}
+        payload.update(self.inference_metrics.drain_prompt_metrics())
         if self.train_source.scheduler is not None:
             payload |= self.train_source.scheduler.metrics()
+            if self.train_source.scheduler.batch_shortfall:
+                body += f" | category shortfall={self.train_source.scheduler.batch_shortfall}"
             payload["scheduler/ready_traces"] = train_batch
             payload["scheduler/partial_group_episodes"] = train_buffered
             payload["scheduler/buffered_tokens"] = self.train_sink.buffered_token_count()
@@ -990,7 +1048,7 @@ class Orchestrator:
             f"Turns {eff.num_turns.mean():.1f} | Branches {eff.num_branches.mean():.1f} | "
             f"Max Off-Policy {max_off_policy_steps} | "
             f"Error {episodes.metrics.has_error.mean():.1%} | Cancelled {episodes.metrics.cancelled.mean():.1%} | "
-            f"Truncation {eff.is_truncated.mean():.1%}"
+            f"Truncation {eff.is_truncated.mean():.1%} | Orch RSS {get_process_rss_gib():.1f} GiB"
         )
         if len(self.train_envs) <= 1:
             get_logger().success(head)
@@ -1066,15 +1124,15 @@ class Orchestrator:
     async def maybe_save_ckpt(self, step: int) -> float:
         """Checkpoint the step just shipped if it's an interval boundary. Returns
         elapsed time (0.0 when no save happened)."""
-        if self.config.ckpt is None or not self.config.ckpt.interval:
+        ckpt = self.config.ckpt
+        if ckpt is None:
             return 0.0
-        # The final step's checkpoint is written once in ``start()``'s teardown; skip it here so
-        # we don't double-save. This mirrors the trainer (its is_last_step skips the in-loop save).
-        if self.config.max_steps is not None and step >= self.config.max_steps:
+        # Snapshot the final shipment here too, even with no periodic
+        # interval. Resume waits for the matching trainer checkpoint.
+        is_final = step == self.config.max_steps
+        if not is_final and (not ckpt.interval or step % ckpt.interval):
             return 0.0
-        if step % self.config.ckpt.interval != 0:
-            return 0.0
-        get_logger().info(f"Saving checkpoint at step {step}")
+        get_logger().info(f"Saving {'final ' if is_final else ''}checkpoint at step {step}")
         t = time.perf_counter()
         # Synchronous on purpose: the payload is tiny, and snapshotting on the
         # event loop keeps the dispatcher from mutating TrainSource mid-save
@@ -1087,12 +1145,6 @@ class Orchestrator:
             self.train_source.scheduler.observe_duration(env_name, duration)
 
     def allowed_train_sources(self) -> set[str]:
-        from prime_rl.orchestrator.scheduling import eligible_sources
-
-        sources = [
-            (env.name, env.config.env.taskset.id, float(env.config.ratio), env.config.group_size)
-            for env in self.train_envs
-        ]
         pressure = self.train_sink.pending_batch_by_env()
         if self.train_source.scheduler is not None:
             outstanding = {}
@@ -1105,9 +1157,20 @@ class Orchestrator:
                 self.dispatcher.max_inflight,
                 buffered_tokens=self.train_sink.buffered_token_count(),
                 token_limit=scheduler.window * self.config.seq_len,
+                available={
+                    name
+                    for name, curriculum in self.train_source.curricula.items()
+                    if curriculum.sampler.has_available_tasks
+                },
             )
             self._log_admission(scheduler, chosen)
             return chosen
+        from prime_rl.orchestrator.scheduling import eligible_sources
+
+        sources = [
+            (env.name, env.config.env.taskset.id, float(env.config.ratio), env.config.group_size)
+            for env in self.train_envs
+        ]
         for name, size in self.dispatcher.train_reservations.values():
             pressure[name] = pressure.get(name, 0) + size
         target = self.config.batch_size * self.config.concurrency.lookahead_batches

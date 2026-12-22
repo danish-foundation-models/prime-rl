@@ -19,7 +19,23 @@ prime_rl_lumi_export_pythonpath() {
   path="$path:$project_dir/deps/prime-kernels"
   path="$path:$project_dir/deps/pydantic-config/src"
 
+  local dfm_envs_dir=${DFM_ENVS_DIR:-${LUMI_ROOT:-/scratch/project_465002751/rasmus}/dfm-envs}
+  if [[ -d "$dfm_envs_dir" ]]; then
+    path="$path:$dfm_envs_dir"
+    for dfm_env_root in "$dfm_envs_dir/environments" "$dfm_envs_dir/envs"; do
+      [[ -d "$dfm_env_root" ]] || continue
+      while IFS= read -r -d '' pyproject; do
+        env_dir=${pyproject%/pyproject.toml}
+        path="$path:$env_dir"
+      done < <(
+        find "$dfm_env_root" -mindepth 2 -maxdepth 4 -type f \
+          -name pyproject.toml -print0 | sort -z
+      )
+    done
+  fi
+
   for env_root in \
+    "$scan_dir/deps/dfm-envs/environments" \
     "$scan_dir/deps/prime-envs/environments" \
     "$scan_dir/deps/research-environments/environments"
   do
@@ -34,12 +50,21 @@ prime_rl_lumi_export_pythonpath() {
     )
   done
 
+  # The single-node RL smoke config and config tests use this workspace
+  # taskset. Keep the verifiers library itself in the pinned metadata layer.
+  if [[ -d "$scan_dir/deps/verifiers/environments/reverse_text/reverse_text" ]]; then
+    path="$path:$project_dir/deps/verifiers/environments/reverse_text"
+  fi
+
   # lumi_prepare_runtime.sh records the image-keyed base package layer.
   local base_metadata
   base_metadata=$(cat "$metadata_dir/.base" 2>/dev/null) || {
     echo "Runtime metadata predates the base layer; rerun lumi_prepare_runtime.sh" >&2; return 1;
   }
   [[ -f "$base_metadata/.ready" ]] || { echo "Missing SIF base package layer: $base_metadata" >&2; return 1; }
+  # Entry points such as vllm-router live alongside the image-keyed base,
+  # separately from the commit-keyed rl and trainer scripts.
+  export PRIME_RL_BASE_BIN="$base_metadata/bin"
   if [[ -n ${PRIME_RL_ENVIRONMENT_SITE_PACKAGES:-} ]]; then
     [[ -f "$PRIME_RL_ENVIRONMENT_SITE_PACKAGES/.ready" ]] || {
       echo "Missing validated agentic environment dependency layer" >&2; return 1;
@@ -49,7 +74,32 @@ prime_rl_lumi_export_pythonpath() {
   if [[ -d "$scan_dir/deps/text2sql-env/environments/text2sql/text2sql" ]]; then
     path="$path:$project_dir/deps/text2sql-env/environments/text2sql"
   fi
+  # Multi-SWE registers thousands of Python modules on import, even
+  # during a launcher dry-run. Prefer a verified single-file copy of
+  # this base layer's package when available. Live tasksets stay first.
+  local archive="${base_metadata%/*/*}/imports/${base_metadata##*/}-multi-swe-bench.zip"
+  if [[ -r "$archive" && ${PRIME_RL_MULTISWE_ARCHIVE:-1} == 1 ]]; then
+    path="$path:$archive"
+  fi
   export PYTHONPATH="$path:$metadata_dir:$base_metadata"
+}
+
+# The local launcher partitions numeric CUDA ordinals between child processes.
+# Slurm's ROCr mask is the outer allocation. HIP enumerates from zero inside
+# it, even if the physical GCDs are e.g. 4,5,6. Keep the allocation intact.
+prime_rl_lumi_local_rl_devices() {
+  local count=${1:?allocated GPU count is required}
+  if [[ -n ${ROCR_VISIBLE_DEVICES:-} ]]; then
+    local -a devices
+    IFS=, read -ra devices <<< "$ROCR_VISIBLE_DEVICES"
+    count=${#devices[@]}
+    CUDA_VISIBLE_DEVICES=$(seq -s, 0 "$((count - 1))")
+  elif [[ -n ${HIP_VISIBLE_DEVICES:-} ]]; then
+    CUDA_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES
+  elif [[ -z ${CUDA_VISIBLE_DEVICES:-} ]]; then
+    CUDA_VISIBLE_DEVICES=$(seq -s, 0 "$((count - 1))")
+  fi
+  export CUDA_VISIBLE_DEVICES HIP_VISIBLE_DEVICES="$CUDA_VISIBLE_DEVICES"
 }
 
 # AITER compiles JIT modules into AITER_JIT_DIR and template ops into

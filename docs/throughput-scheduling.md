@@ -136,6 +136,49 @@ steady-state occupancy estimate. Without measured priors, the first fill begins 
 the common duration/yield defaults and learns as work completes; it is not an oracle
 startup allocation. Credits, estimates, and startup progress are checkpointed.
 
+For explicit categories, `scheduler_refill_groups` defaults to zero. A positive
+value gives priority to categories whose next batch is under-covered. The goal
+in usable groups is the larger of the batch target and this setting, capped by
+the category's lookahead share. Divide the gap after ready inventory by the
+estimated yield, cap it at the maximum oversampling budget, then subtract
+outstanding groups. Each unfinished group counts once, including a group
+waiting for its final member. Positive gaps take priority over normal launch
+weights and can raise the duration-based budget up to the configured ceiling.
+Within-category ratios, resource guards and batch selection still apply.
+The existing duration, yield, credit and served-count state survives changes
+to this admission setting.
+
+`scale_isolated_preemptions = true` scales a single preemption cut by the
+number of decode engines when at least eight engines report, mean KV is below
+the growth threshold, no capacity or prefill queue is active and there has
+been no recent preemption. A partial poll blocks growth and disables this
+discount. Repeated preemptions and overload retain the full cut.
+
+`target_running_per_engine` is optional and requires a finite
+`max_inflight`. It changes the rate of recovery, leaving the normal growth,
+trim and cut gates in place. After three consecutive complete, clear polls
+with every decode replica active and no decode queues, the cap grows
+incrementally on training completions with positive token counts. When
+normal 10% growth would reach the target, that rate stays in effect.
+Otherwise the per-turnover factor is the square of the ratio of target to
+observed mean, capped at 2.00. This aims to close the gap over half a
+turnover. At least half the
+active episodes must be running on the engines, the pool must bind admission,
+mean KV must be below 90% of the growth threshold, and fewer than five of
+the last 100 train outcomes can be infrastructure errors. A stale poll,
+recent pressure or a policy pause with idle engines interrupts acceleration.
+After the sandbox cooldown, these checks also allow its ceiling to recover
+by at most 50% per turnover. The KV ceiling keeps its original 2% rate.
+`concurrency/running_per_engine` and `concurrency/turnover_growth` describe
+the latest decode observation and its growth factor before ceiling limits.
+
+When vLLM exports `prompt_tokens_by_source_total`, each pipeline log reports
+the token-weighted fractions for local computation, local cache hits and
+external KV transfers under `concurrency/prompt_fraction/*`. These stay
+available with `collect_inference_metrics = false`. Engines missing a series
+or showing a counter reset contribute no tokens for that interval. Empty
+windows omit the fractions. External transfers include CPU cache hits.
+
 Live-policy episode durations subtract intervals when the dispatcher is paused for
 policy replacement. This estimates active rollout time; tool work can overlap a
 policy pause, so it is not an exact model/environment duty-cycle measurement.
@@ -186,6 +229,7 @@ waits and is not the same as active model-request concurrency.
 - `scheduler/batch_share_total_variation`: per-batch mixture error (zero is exact).
 - `scheduler/duration_seconds/*`, `usable_yield/*`: source estimates.
 - `scheduler/group_budget/*`, `launch_share/*`: MiMo scope budgets and selection weights.
+- `scheduler/refill_demand/*` measures required groups before subtracting reservations.
 - `scheduler/mean_oversampling`: selected demand-weighted oversampling ratio.
 - `scheduler/blocked/source_group_budget`: unretired groups exhausted scope budgets.
 

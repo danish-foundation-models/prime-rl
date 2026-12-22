@@ -23,7 +23,7 @@ def valid_rewards(group: list[vf.Episode]) -> list[float]:
         trace.reward
         for episode in group
         for trace in episode.traces
-        if not trace.has_error and trace.agent.trainable
+        if not trace.has_error and trace.agent.trainable and trace.num_turns > 0
     ]
 
 

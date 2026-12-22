@@ -2,7 +2,9 @@
 """Terminate UCloud sandboxes tagged by a PRIME-RL config."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import sys
+import time
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -80,6 +82,83 @@ def _sandbox_labels(record: dict[str, Any]) -> dict[str, Any]:
     return labels if isinstance(labels, dict) else {}
 
 
+def _parse_label_kv(items: list[str]) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    for item in items:
+        if "=" not in item:
+            raise ValueError(f"--label-kv expects KEY=VALUE, got {item!r}")
+        key, value = item.split("=", 1)
+        if not key or not value:
+            raise ValueError(f"--label-kv expects non-empty KEY=VALUE, got {item!r}")
+        pairs.append((key, value))
+    return pairs
+
+
+def _matches_labels(
+    sandbox_labels: dict[str, Any],
+    *,
+    bool_labels: set[str],
+    kv_labels: list[tuple[str, str]],
+) -> bool:
+    if any(sandbox_labels.get(label) == "true" for label in bool_labels):
+        return True
+    return any(str(sandbox_labels.get(key)) == value for key, value in kv_labels if key in sandbox_labels)
+
+
+def _delete_sandboxes(
+    client: Any,
+    sandbox_ids: list[str],
+    *,
+    dry_run: bool,
+    max_workers: int,
+    deadline: float | None,
+) -> tuple[int, int, int]:
+    """Delete sandbox IDs in parallel up to an optional monotonic deadline.
+
+    Returns ``(attempted, deleted, failed)``.
+    """
+    if not sandbox_ids:
+        return 0, 0, 0
+    if dry_run:
+        for sandbox_id in sandbox_ids[:20]:
+            print(f"would delete sandbox {sandbox_id}")
+        if len(sandbox_ids) > 20:
+            print(f"... and {len(sandbox_ids) - 20} more")
+        return len(sandbox_ids), 0, 0
+
+    verbose = len(sandbox_ids) <= 20
+    deleted = 0
+    failed = 0
+    attempted = 0
+
+    def _delete_one(sandbox_id: str) -> tuple[str, Exception | None]:
+        if deadline is not None and time.monotonic() >= deadline:
+            return sandbox_id, TimeoutError("cleanup deadline reached before delete")
+        try:
+            client.delete_sandbox(sandbox_id)
+            return sandbox_id, None
+        except Exception as exc:
+            return sandbox_id, exc
+
+    workers = max(1, min(max_workers, len(sandbox_ids)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_delete_one, sid) for sid in sandbox_ids]
+        for fut in as_completed(futures):
+            sandbox_id, exc = fut.result()
+            attempted += 1
+            if exc is None:
+                deleted += 1
+                if verbose:
+                    print(f"deleted sandbox {sandbox_id}")
+            else:
+                failed += 1
+                if verbose or failed <= 10:
+                    print(f"failed to delete sandbox {sandbox_id}: {exc}", file=sys.stderr)
+    if failed > 10 and not verbose:
+        print(f"... ({failed} total delete failures)", file=sys.stderr)
+    return attempted, deleted, failed
+
+
 def _main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, help="Resolved PRIME-RL TOML config.")
@@ -87,7 +166,25 @@ def _main() -> int:
         "--label",
         action="append",
         default=[],
-        help="UCloud label to clean. Can be provided multiple times.",
+        help="UCloud boolean label to clean (matches label='true'). Can be provided multiple times.",
+    )
+    parser.add_argument(
+        "--label-kv",
+        action="append",
+        default=[],
+        help="UCloud key=value label to clean (e.g. slurm_job_id=12345). Can be provided multiple times.",
+    )
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=24,
+        help="Concurrent delete worker threads (default: 24).",
+    )
+    parser.add_argument(
+        "--deadline-seconds",
+        type=float,
+        default=None,
+        help="Optional overall wall-clock budget in seconds for the cleanup sweep.",
     )
     parser.add_argument(
         "--sandbox-id",
@@ -130,8 +227,11 @@ def _main() -> int:
         labels.extend(_ucloud_labels(args.config))
 
     labels = sorted(set(labels))
-    if not labels:
+    kv_labels = _parse_label_kv(args.label_kv)
+    if not labels and not kv_labels:
         print("No UCloud labels found to clean.", file=sys.stderr)
+
+    deadline = (time.monotonic() + args.deadline_seconds) if args.deadline_seconds is not None else None
 
     try:
         from ucloud_sandboxes_sdk import SandboxClient
@@ -209,7 +309,7 @@ def _main() -> int:
                     file=sys.stderr,
                 )
 
-    if labels:
+    if labels or kv_labels:
         label_set = set(labels)
         targets: list[str] = []
         try:
@@ -225,22 +325,25 @@ def _main() -> int:
             if isinstance(record, dict):
                 sandbox_id = _sandbox_id(record)
                 sandbox_labels = _sandbox_labels(record)
-                if sandbox_id and any(
-                    sandbox_labels.get(label) == "true" for label in label_set
+                if sandbox_id and _matches_labels(
+                    sandbox_labels,
+                    bool_labels=label_set,
+                    kv_labels=kv_labels,
                 ):
                     targets.append(sandbox_id)
 
-        print(f"Found {len(targets)} UCloud sandbox(es) for labels: {', '.join(labels)}")
-        for sandbox_id in targets:
-            total += 1
-            if args.dry_run:
-                print(f"would delete sandbox {sandbox_id}")
-                continue
-            print(f"deleting sandbox {sandbox_id}")
-            try:
-                client.delete_sandbox(sandbox_id)
-            except Exception as exc:
-                print(f"failed to delete sandbox {sandbox_id}: {exc}", file=sys.stderr)
+        desc_parts = [*labels, *(f"{k}={v}" for k, v in kv_labels)]
+        print(f"Found {len(targets)} UCloud sandbox(es) for labels: {', '.join(desc_parts)}")
+        attempted, deleted, failed = _delete_sandboxes(
+            client,
+            targets,
+            dry_run=args.dry_run,
+            max_workers=args.max_workers,
+            deadline=deadline,
+        )
+        total += len(targets)
+        if not args.dry_run and targets:
+            print(f"Cleanup sweep complete: deleted={deleted} failed={failed} attempted={attempted}/{len(targets)}")
 
     print(f"Total matched UCloud resource(s): {total}")
     return 0

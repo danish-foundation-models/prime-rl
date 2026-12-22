@@ -481,7 +481,7 @@ def test_single_node_auto_inference_ports_follow_server_port():
 def test_multi_node_auto_inference_parallelism():
     config = RLConfig.model_validate(
         {
-            "trainer": {},
+            "trainer": {"model": {"cp": 2}},
             "orchestrator": {},
             "inference": {"vllm": {"tensor_parallel_size": 4}},
             "deployment": {
@@ -497,6 +497,9 @@ def test_multi_node_auto_inference_parallelism():
     assert config.inference is not None
     assert config.inference.vllm.data_parallel_size_local == 2
     assert config.inference.vllm.data_parallel_size == 2
+    assert config.orchestrator.num_train_workers == 4
+    assert config.orchestrator.rollout_transport.subscribers_per_rank == 2
+    assert config.trainer.rollout_transport.subscribers_per_rank == 2
 
 
 def test_orchestrator_vlm_requires_renderer():

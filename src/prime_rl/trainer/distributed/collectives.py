@@ -156,7 +156,7 @@ _mxfp8_all_to_all.register_autograd(
 def _all_gather(x: torch.Tensor, dim: int, group_size: int, group_name: str) -> torch.Tensor:
     gathered = x.movedim(dim, 0).contiguous()
     output = gathered.new_empty((gathered.shape[0] * group_size, *gathered.shape[1:]))
-    dist.all_gather_into_tensor(
+    dist.all_gather_single(
         output,
         gathered,
         group=dist.distributed_c10d._resolve_process_group(group_name),
@@ -175,7 +175,7 @@ def _all_gather_fake(x: torch.Tensor, dim: int, group_size: int, group_name: str
 def _reduce_scatter_sum(x: torch.Tensor, dim: int, group_size: int, group_name: str) -> torch.Tensor:
     scattered = x.movedim(dim, 0).contiguous()
     output = scattered.new_empty((scattered.shape[0] // group_size, *scattered.shape[1:]))
-    dist.reduce_scatter_tensor(
+    dist.reduce_scatter_single(
         output,
         scattered,
         group=dist.distributed_c10d._resolve_process_group(group_name),

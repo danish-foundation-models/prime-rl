@@ -735,6 +735,9 @@ class RLConfig(BaseConfig):
     @model_validator(mode="after")
     def auto_setup_deployment(self):
         self.orchestrator.pad_to_multiple_of = self.trainer.model.cp
+        for transport in (self.rollout_transport, self.trainer.rollout_transport, self.orchestrator.rollout_transport):
+            if transport is not None and transport.type == "zmq":
+                transport.subscribers_per_rank = self.trainer.model.cp
         if self.deployment.type == "single_node":  # single-node
             # set num_train_workers to the number of data replicas
             non_data_parallel_size = self.trainer.model.cp

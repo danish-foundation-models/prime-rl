@@ -305,7 +305,10 @@ counts. Do not send a separate parity client during the capacity run. Cold/cold
 controls can diverge under different batch compositions. The capacity driver saves
 initial, first-reload, and occupied-reload responses, uses distinct cache salts
 for those comparisons, and waits for aborted stress requests to drain before
-the final comparison. An OOM-free reload alone does not establish output parity.
+the final comparison. For identical weights the serial 128K controls must
+match all 32 greedy token IDs and their finite log probabilities exactly.
+Check `token_match` and `max_logprob_delta` in the reload stages of
+`report.json`. Identical decoded text can hide a change in token scores.
 
 The LUMI template exports `PRIME_RL_SUPER_RELOAD_OVERLAY` before sourcing the
 Super bootstrap, so it can compose the import hook before Python starts. Keep

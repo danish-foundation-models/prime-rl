@@ -42,7 +42,7 @@ def make_rollout(
             )
         ]
         if advantages is not None
-        else []
+        else [vf.MessageNode(message=vf.AssistantMessage(content="answer"), sampled=True)]
     )
     trace = vf.Trace(
         task=vf.TraceTask(

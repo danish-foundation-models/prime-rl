@@ -87,6 +87,9 @@ class TrainingSample(msgspec.Struct, array_like=True, gc=False, omit_defaults=Tr
     branch_index: int | None = None
     sampler_topk_ids: EncodedTensor | None = None
     sampler_topk_logprobs: EncodedTensor | None = None
+    # Optional sorted int32 token offsets. With offsets the head tensors
+    # contain only evidence rows. Without them the original dense layout applies.
+    sampler_topk_positions: bytes | None = None
 
 
 # Orchestrator -> Trainer
@@ -127,3 +130,4 @@ class MicroBatch(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     branch_indices: list[int] | None = None
     sampler_topk_ids: EncodedTensor | None = None
     sampler_topk_logprobs: EncodedTensor | None = None
+    sampler_topk_positions: bytes | None = None

@@ -22,6 +22,7 @@ set -euo pipefail
 
 PROJECT_DIR={{ project_dir }}
 CONFIG_PATH={{ config_path }}
+export CONFIG_DIR={{ config_dir }}
 
 LUMI_ROOT=${LUMI_ROOT:-/scratch/project_465002751/rasmus}
 SIF=${SIF:-/scratch/project_465002751/shared/sif/lumi-posttrain-u24r72-t213-vllm028.sif}
@@ -84,16 +85,11 @@ set -a
 if [[ -f $POST_ROOT/.env ]]; then source $POST_ROOT/.env; fi
 if [[ -f /workdir/.env ]]; then source /workdir/.env; fi
 set +a
-export PATH=$PRIME_RL_METADATA_DIR/bin:/opt/venv/bin:\$PATH
 source /workdir/scripts/lumi_runtime_env.sh
 prime_rl_lumi_export_pythonpath $PRIME_RL_METADATA_DIR
+export PATH=$PRIME_RL_METADATA_DIR/bin:\$PRIME_RL_BASE_BIN:/opt/venv/bin:\$PATH
 export PYTHONNOUSERSITE=1
-if [[ -n \"\${ROCR_VISIBLE_DEVICES:-}\" && -z \"\${HIP_VISIBLE_DEVICES:-}\" ]]; then
-  export HIP_VISIBLE_DEVICES=\"\${ROCR_VISIBLE_DEVICES}\"
-fi
-if [[ -n \"\${HIP_VISIBLE_DEVICES:-}\" && -z \"\${ROCR_VISIBLE_DEVICES:-}\" ]]; then
-  export ROCR_VISIBLE_DEVICES=\"\${HIP_VISIBLE_DEVICES}\"
-fi
+prime_rl_lumi_local_rl_devices {{ gpus_per_node }}
 if [[ -n \"\${SSL_CERT_FILE:-}\" && ! -f \"\${SSL_CERT_FILE}\" ]]; then
   unset SSL_CERT_FILE
 fi

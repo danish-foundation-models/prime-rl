@@ -4,6 +4,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from prime_rl.trainer.batch import nemotron_h_active_mm_params
 from prime_rl.trainer.lora import has_lora_layers
 from prime_rl.trainer.models.layers.lora import MultiLoRAModule
 from prime_rl.trainer.world import get_world
@@ -37,7 +38,9 @@ class PerfCounter:
             self.gpu_peak_flops = self._get_peak_flops(torch.cuda.get_device_name(torch.device("cuda")))
         else:
             self.gpu_peak_flops = 0
-        self.num_flop_per_token = self._get_num_flop_per_token(model.config, seq_len=seq_len)
+        self._linear_flops = self._get_linear_flops(model.config)
+        self._attention_flops = self._attention_coefficient(model.config)
+        self.num_flop_per_token = self._linear_flops + self._attention_flops * seq_len
 
     def count_tokens(self, tokens: int) -> None:
         """Push a step into the sliding window. Time is recorded internally."""
@@ -62,7 +65,10 @@ class PerfCounter:
         """Single-step throughput from a caller-provided duration."""
         return tokens / fwd_bwd_time
 
-    def get_step_mfu(self, tokens: int, fwd_bwd_time: float) -> float:
+    def get_step_mfu(self, tokens: int, fwd_bwd_time: float, *, sum_squared_seqlens: int | None = None) -> float:
+        if sum_squared_seqlens is not None:
+            flops = self._linear_flops * tokens + self._attention_flops * sum_squared_seqlens
+            return 100 * flops / fwd_bwd_time / self.gpu_peak_flops / self._world.world_size
         return self._mfu_from_tps(self.get_step_tokens_per_second(tokens, fwd_bwd_time))
 
     def _mfu_from_tps(self, tokens_per_second: float) -> float:
@@ -96,6 +102,11 @@ class PerfCounter:
             # Checked after GB200/GB300 to avoid false match on "GB300"
             return 2.25e15  # This is half of the FLOPS reported in torchtitan
         # AMD Instinct GPUs
+        if "MI250X" in device_name:
+            # ROCm exposes the two GCDs of a 383 TFLOPS MI250X as separate devices.
+            # https://docs.lumi-supercomputer.eu/hardware/lumig/
+            # https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/instinct-mi200-datasheet.pdf
+            return 383e12 / 2
         if "MI300X" in device_name:
             # https://www.amd.com/en/products/accelerators/instinct/mi300/mi300x.html
             # Peak BF16: 1307.4 TFLOPS (matrix)
@@ -114,6 +125,8 @@ class PerfCounter:
         # Handle VLM models with nested text_config (e.g., Qwen3-VL)
         if hasattr(config, "text_config"):
             config = config.text_config
+        if getattr(config, "model_type", None) == "nemotron_h":
+            return nemotron_h_active_mm_params(config)
 
         vocab_size = config.vocab_size
         hidden_size = config.hidden_size
@@ -174,43 +187,35 @@ class PerfCounter:
         ## Total
         return q_params + kv_params + o_params + dense_mlp_params + sparse_mlp_params + lm_head_params
 
-    def _get_num_flop_per_token(self, model_config: PretrainedConfig, seq_len: int) -> int:
-        # Handle VLM models with nested text_config (e.g., Qwen3-VL)
-        if hasattr(model_config, "text_config"):
-            model_config = model_config.text_config
-
-        l, h, q, t = (  # noqa: E741
-            model_config.num_hidden_layers,
-            model_config.num_attention_heads,
-            model_config.hidden_size // model_config.num_attention_heads,
-            seq_len,
-        )
+    @staticmethod
+    def _attention_coefficient(model_config: PretrainedConfig) -> int:
+        config = getattr(model_config, "text_config", model_config)
+        if getattr(config, "model_type", None) == "nemotron_h":
+            return 12 * config.layers_block_type.count("attention") * config.num_attention_heads * config.head_dim
         # Reasoning behind the factor of 12 for the self-attention part of the formula:
         # 1. each self-attention has 2 matmul in the forward and 4 in the backward (6)
         # 2. the flash attention does 1 more matmul recomputation in the backward
         #    but recomputation should not be counted in calculating MFU           (+0)
         # 3. each matmul performs 1 multiplication and 1 addition                 (*2)
         # 4. we follow the convention and do not account for sparsity in causal attention
-        attention_flops = 12 * l * h * q * t
+        head_dim = config.hidden_size // config.num_attention_heads
+        return 12 * config.num_hidden_layers * config.num_attention_heads * head_dim
 
+    def _get_linear_flops(self, model_config: PretrainedConfig) -> int:
         if has_lora_layers(self.model):
             # LoRA case:
             # - Frozen base matmuls still incur dX in backward: 2×, plus forward: 2× => 4× active_mm
             # - Fully trainable non-LoRA params (modules_to_save) cost 6×
             # - LoRA adapter params cost 6×
-            # Combined (to avoid double counting): 4*active_mm + 2*fully_trainable + 6*lora_adapters + attention
+            # Combined (to avoid double counting): 4*active_mm + 2*fully_trainable + 6*lora_adapters
             active_mm_params = self.get_active_mm_params(model_config)
             lora_adapter_params = self._count_lora_adapter_params()
             fully_trainable_params = self._count_fully_trainable_params_excluding_lora()
 
-            flop_per_token = (
-                4 * active_mm_params + 2 * fully_trainable_params + 6 * lora_adapter_params + attention_flops
-            )
-        else:
-            # standard case: full fine-tuning, all params participate in forward (2×) and backward (4×)
-            flop_per_token = 6 * self.get_active_mm_params(model_config) + attention_flops
+            return 4 * active_mm_params + 2 * fully_trainable_params + 6 * lora_adapter_params
 
-        return flop_per_token
+        # Full fine-tuning: forward (2×) and backward (4×).
+        return 6 * self.get_active_mm_params(model_config)
 
     def _count_lora_adapter_params(self) -> int:
         """Count LoRA adapter parameters (sum of lora_A and lora_B across all MultiLoRAModules)."""

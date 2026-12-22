@@ -3,7 +3,17 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from prime_rl.trainer.batch import _is_multimodal_sample, build_bin_cost, pad_micro_batch, prepare_batch, prepare_sample
+from prime_rl.trainer.batch import (
+    _distribute_group,
+    _is_multimodal_sample,
+    _materialize_bin,
+    _MicroBatchBin,
+    build_bin_cost,
+    decode_sampler_topk,
+    pad_micro_batch,
+    prepare_batch,
+    prepare_sample,
+)
 from prime_rl.transports.batch.types import EncodedTensor, MicroBatch, RoutedExperts, TrainingSample
 
 
@@ -78,6 +88,46 @@ def make_flops_config():
         num_hidden_layers=2,
         head_dim=8,
     )
+
+
+def test_indexed_topk_matches_dense_across_truncation_mixed_samples_and_padding(make_training_example):
+    examples = [make_training_example() for _ in range(4)]
+    for i, sample in enumerate(examples[1:], 1):
+        ids = np.full((4, 3), -1, dtype=np.int32)
+        values = np.zeros((4, 3), dtype=np.float32)
+        ids[[0, 3]] = np.arange(6, dtype=np.int32).reshape(2, 3) + i * 10
+        values[[0, 3]] = -ids[[0, 3]] / 7
+        sample.sampler_topk_ids = _encoded(ids)
+        sample.sampler_topk_logprobs = _encoded(values)
+
+    def packed():
+        batches = [prepare_sample(s, n) for s, n in zip(examples, [4, 4, 3, 4], strict=True)]
+        return pad_micro_batch(_materialize_bin(_MicroBatchBin(samples=batches, length=15)), 16)
+
+    expected = decode_sampler_topk(packed())
+    for sample in examples[2:]:
+        for field in ("sampler_topk_ids", "sampler_topk_logprobs"):
+            tensor = getattr(sample, field)
+            array = np.frombuffer(tensor.data, dtype=tensor.dtype).reshape(tensor.shape)
+            setattr(sample, field, _encoded(array[[0, 3]]))
+        sample.sampler_topk_positions = np.array([0, 3], dtype=np.int32).tobytes()
+    compact = packed()
+    assert compact.sampler_topk_ids.shape == [7, 3]
+    np.testing.assert_array_equal(
+        np.frombuffer(compact.sampler_topk_positions, dtype=np.int32), [4, 5, 6, 7, 8, 11, 14]
+    )
+    for before, after in zip(expected, decode_sampler_topk(compact), strict=True):
+        assert before.tobytes() == after.tobytes()
+
+
+@pytest.mark.parametrize("positions", [[-1, 1], [1, 4], [2, 1], [1, 1], [2]])
+def test_indexed_topk_rejects_malformed_rows(make_training_example, positions):
+    sample = make_training_example()
+    sample.sampler_topk_positions = np.array(positions, dtype=np.int32).tobytes()
+    sample.sampler_topk_ids = _encoded(np.ones((2, 3), dtype=np.int32))
+    sample.sampler_topk_logprobs = _encoded(np.zeros((2, 3), dtype=np.float32))
+    with pytest.raises(ValueError, match="sampler top-k"):
+        prepare_sample(sample, 4)
 
 
 def test_training_sample_requires_env_name():
@@ -239,6 +289,23 @@ def test_pack_first_then_balance_distributes_micro_batches_by_tokens_without_mod
     )
 
     assert _worker_token_sums(balanced) == [170, 170]
+
+
+@pytest.mark.parametrize("workers", [1, 2, 4, 8])
+def test_synchronized_microsteps_keep_cost_cohorts_and_all_sequences(monkeypatch, workers):
+    monkeypatch.setenv("PRIME_RL_ALIGN_MICROBATCHES", "1")
+    lengths = [82, 71, 13, 63, 23, 10, 34, 49, 56, 12, 12, 87, 30, 78, 70, 32]
+    batches = [prepare_sample(make_sized_training_example(n), seq_len=100) for n in lengths]
+    cost = build_bin_cost(make_flops_config())
+    by_rank = _distribute_group(batches, workers, cost)
+    assert sorted(map(id, _flatten_batches(by_rank))) == sorted(map(id, batches))
+    if workers == 1:
+        assert list(map(id, by_rank[0])) == list(map(id, batches))
+        return
+    expected = sorted((cost([n]) for n in lengths), reverse=True)
+    for i, step in enumerate(zip(*by_rank, strict=True)):
+        observed = sorted((cost(mb.sequence_lengths) for mb in step), reverse=True)
+        assert observed == expected[i * workers : (i + 1) * workers]
 
 
 def test_flop_aware_balancing_pairs_long_and_short_sequence_workloads():
@@ -450,11 +517,15 @@ def test_prepare_sample_truncates_mm_at_image_boundary():
         env_name="test-env",
         mm_token_type_ids=mm_token_type_ids,
         mm_kwargs={"pixel_values": _encoded(pixel_values), "image_grid_thw": _encoded(grid)},
+        sampler_topk_ids=_encoded(np.arange(14, dtype=np.int32).reshape(7, 2)),
+        sampler_topk_logprobs=_encoded(np.zeros((7, 2), dtype=np.float32)),
     )
 
     # seq_len=5 falls inside img1 (one of its two placeholders survives) -> drop img1 entirely.
     mb = prepare_sample(sample, seq_len=5)
     assert len(mb.input_ids) == 4  # cut back to img1's first placeholder (index 4)
+    assert mb.sampler_topk_ids.shape == mb.sampler_topk_logprobs.shape == [4, 2]
+    assert np.frombuffer(mb.sampler_topk_ids.data, dtype=np.int32).tolist() == list(range(8))
     assert len(mb.mm_token_type_ids) == len(mb.input_ids)
     n_placeholders = sum(1 for t in mb.mm_token_type_ids if t)
     assert n_placeholders == 2  # only img0's two placeholders remain

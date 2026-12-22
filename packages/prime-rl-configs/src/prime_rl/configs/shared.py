@@ -259,5 +259,8 @@ class ZMQTransportConfig(BaseTransportConfig):
     hwm: int = 10
     """High-water mark (max in-flight messages per ZMQ socket)."""
 
+    subscribers_per_rank: int = Field(1, ge=1)
+    """Trainer processes receiving each DP batch. The RL launcher sets this to the context parallel degree."""
+
 
 TransportConfig: TypeAlias = Annotated[FileSystemTransportConfig | ZMQTransportConfig, Field(discriminator="type")]

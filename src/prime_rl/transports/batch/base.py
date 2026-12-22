@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from pathlib import Path
 
 import msgspec
@@ -22,7 +23,7 @@ class BatchSender(ABC):
         pass
 
     @abstractmethod
-    async def send_encoded(self, buffers: list[bytes]) -> None:
+    async def send_encoded(self, buffers: Sequence[bytes | memoryview]) -> None:
         """Send one msgpack-encoded micro batch list per data rank (``encoder.encode(grid[rank])``)."""
         pass
 

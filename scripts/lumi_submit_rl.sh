@@ -84,8 +84,11 @@ if grep -q 'epp --pool-name' "$SBATCH_PATH"; then
 fi
 RESOLVED_CONFIG_DIR=$(sed -n 's/^export CONFIG_DIR=//p' "$SBATCH_PATH")
 [[ -d "$RESOLVED_CONFIG_DIR" ]] || { echo "FATAL: resolved config directory missing" >&2; exit 1; }
+# The saved source TOML predates CLI overrides. Use the actual replica count
+# from the launcher when it is present (multi-node inference).
+RESOLVED_REPLICAS=$(sed -n 's/^export NUM_INFER_REPLICAS=//p' "$SBATCH_PATH")
 "$LUMI_ROOT/bin/uv" run --offline --no-project --python /usr/bin/python3.11 \
-  python "$SCRIPT_DIR/lumi_check_inference_slots.py" "$RESOLVED_CONFIG_DIR"
+  python "$SCRIPT_DIR/lumi_check_inference_slots.py" "$RESOLVED_CONFIG_DIR" "$RESOLVED_REPLICAS"
 if [[ "$USER_DRY_RUN" == true ]]; then
   exit 0
 fi

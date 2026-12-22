@@ -53,6 +53,18 @@ static_resources:
         use_http_header: true
         http_header_name: x-gateway-destination-endpoint
       connect_timeout: 5s
+{% set backend_keepalive = (inference_env_vars | default({})).get('VLLM_HTTP_TIMEOUT_KEEP_ALIVE', 0) | int %}
+{% if backend_keepalive >= 2 %}
+      # Retire idle upstream sockets before vLLM can close them during reuse.
+      # Only idle connections are affected. Long-running responses stay open.
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          common_http_protocol_options:
+            idle_timeout: {{ (backend_keepalive * 2) // 3 }}s
+          explicit_http_config:
+            http_protocol_options: {}
+{% endif %}
       # Default circuit breakers (~1024) overflow at high inflight concurrency (>=1536),
       # causing "reset reason: overflow" 500s. Raise far above the max concurrent rollouts.
       circuit_breakers:

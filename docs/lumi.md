@@ -31,31 +31,76 @@ under `.cache/prime-rl/metadata`. The metadata target never replaces live source
 Its key also includes `pyproject.toml`, because entry points are packaging
 metadata. Ordinary dirty source edits intentionally reuse the target and are
 picked up immediately through `PYTHONPATH`. The key also includes the SIF's path,
-size and modification time, so each image gets its own target.
+size and modification time, so each image gets its own target. The file hashes
+include the checkout path as given, so run the preparer from the physical path
+(`/pfs/lustrep4/scratch/...`, as the launchers resolve it with `pwd -P`); a logical
+`/scratch/...` `PROJECT_DIR` builds a second, unused layer.
 
 Third-party packages that the SIF lacks (`LUMI_BASE_PACKAGES` in
 `scripts/lumi_prepare_runtime.sh`: harbor, swe-rex, multi-swe-bench, modelexpress,
 vllm-router and their small dependencies) live in one image-keyed base layer under
 `.cache/prime-rl/base/<hash>`, shared by every commit. Each metadata target records
 it in `.base`; `scripts/lumi_runtime_env.sh` appends it after the target. A target
-without `.base` predates this layout: rerun the preparer.
+without `.base` predates this layout. Rerun the preparer in that case.
+Container launchers put the base layer's `bin` on `PATH` after the
+commit-specific entry points. Check the single-node router with
+`./scripts/lumi_run_in_container.sh vllm-router --help` before launch.
+
+The single-node RL smoke uses the `prime-qwen3` renderer for the
+Reverse-Text-SFT checkpoint, the subprocess harness and at most 128
+in-flight episodes. The launcher retains Slurm's ROCr allocation and
+assigns matching HIP and CUDA ordinals to each child process. Check the
+launcher GPU mapping and confirm inference and training use disjoint
+devices. The `reverse-text` taskset is imported from
+`deps/verifiers/environments/reverse_text`. To check the runtime path after
+a checkout change, run
+`./scripts/lumi_run_in_container.sh python -c 'from reverse_text import ReverseTextTaskset'`
+with the same checkout as the launcher.
+
+On ROCm, when Ulysses spans every training rank, its attention exchanges
+use a dedicated process group to avoid a backward stall with FSDP weight
+gathers on WORLD. Larger layouts with a separate CP mesh reuse their
+existing groups. For a small CP smoke check the first backward pass,
+the step checkpoint and the final policy broadcast before testing resume.
+
+The RL launcher and the orchestrator load model files and tokenizers
+without initializing trainer kernels. On the login node, verify
+`./scripts/lumi_run_in_container.sh python -c 'from prime_rl.orchestrator.orchestrator import Orchestrator; from prime_rl.transports.weights.nccl import NCCLWeightReceiver'`.
+Keep GPU-only model and transport imports on the training path.
+
 Before a multi-node RL submission on a new image or layer, load every taskset of the
 resolved orchestrator config with `scripts/lumi_check_tasksets.py` (usage in its
 docstring); a missing package otherwise kills the orchestrator after allocation.
 
 AITER compiles JIT modules into `AITER_JIT_DIR` and template ops into
 `AITER_ROOT_DIR`, which otherwise defaults to `~/.aiter`. The container wrappers
-set both to `.cache/aiter/<SIF name>` unless a job sets them.
+set both to `.cache/aiter/<SIF name>` unless a job sets them. Pass the paths
+through Singularity's explicit `--env` arguments. The SIF sets its own
+`AITER_JIT_DIR` at startup and can shadow an exported host variable. Check the
+worker's AITER import paths for the image-specific cache when diagnosing
+repeated compilations.
 
 Optional gfx90a vLLM source overlays (`scripts/lumi_prepare_vllm_overlay.sh`,
 selected with `PRIME_RL_VLLM_OVERLAY`) are described in
 [Nemotron Super RL](lumi-rl-super.md#inference-stack-r72).
+The [Munin 2.1 guide](lumi-munin2.md#regenerate-and-validate) covers the
+separate tuned overlay for the 8t16i layout.
 
-RL jobs also add every local package beneath
-`deps/verifiers/environments/` and `deps/research-environments/environments/`
-to the live-source path. This is generated centrally by
-`scripts/lumi_runtime_env.sh`; repository-bundled environments such as
-`reverse-text` therefore remain outside the SIF and track checkout edits.
+`scripts/lumi_runtime_env.sh` includes the live `dfm-envs` tasksets, local
+environment packages under `deps/prime-envs`, `deps/dfm-envs` and
+`deps/research-environments` when present, and the `reverse-text` example
+under `deps/verifiers/environments`. The single-node RL smoke uses the
+combined `resolved/rl.json`. Multi-node runs use split component files.
+
+Cold Lustre reads of Multi-SWE adapters can dominate configuration parsing.
+The optional command below verifies the installed package's source hashes
+and packs it into one image-keyed archive under `.cache/prime-rl/imports`.
+Live environment code retains priority. To compare with the unpacked
+dependency, set `PRIME_RL_MULTISWE_ARCHIVE=0` before running the wrapper.
+
+```bash
+./scripts/lumi_run_in_container.sh python scripts/lumi_prepare_multiswe.py
+```
 
 ## Launch surfaces
 
@@ -246,12 +291,20 @@ inside the operational SIF during dry-run and submission. Do not accept a render
 check as executable availability validation. Missing router binaries cause exit 127
 on inference node zero and tear down the whole allocation.
 
+The router preflight reads each binary sequentially before probing it to
+avoid slow random page faults on cold Lustre clients. A status of 124
+identifies a timeout. The error distinguishes the file read from execution.
+Reproduce the check with `./scripts/lumi_run_in_container.sh bash /workdir/scripts/lumi_check_router.sh`
+and include `--pd` for disaggregated inference. Confirm the full dry-run also
+passes the inference slot check.
+
 The wrapper also refuses, at dry-run and submission, a config whose inference request
 slots cannot serve every rollout in flight: `num_infer_replicas` x
 `[inference.vllm] max_num_seqs` must be at least `[orchestrator.concurrency]
 max_inflight` (`scripts/lumi_check_inference_slots.py`). Below that, rollouts queue in
 vLLM while their sandboxes idle; the r21 smoke r4 ran 4 x 64 slots for 512 rollouts.
-Check vLLM's KV cache usage after raising `max_num_seqs`.
+The check uses the rendered replica count so that command-line overrides
+take effect. Check vLLM's KV cache usage after raising `max_num_seqs`.
 
 The orchestrator's concurrency controller sizes the in-flight pool from engine KV use. A
 rollout's KV keeps growing long after admission (SWE contexts reach 128K, math answers
