@@ -1,0 +1,83 @@
+# Launch handoff sets one-epoch steps and 5% warmup from the completed r5 manifest.
+output_dir = "/scratch/project_465002751/rasmus/artifacts/training"
+clean = false
+# One pass: ceil(81581 packed sequences / global batch 32).
+max_steps = 2550
+dist_timeout_seconds = 600
+matmul_precision = "highest"
+
+[run]
+name = "apertus-v7r5-distilled20w8k-sink4-12full-16n-cp4-bs32-lr2e5-rope16-r1"
+
+[model]
+name = "/scratch/project_465002751/rasmus/artifacts/training/apertus-swa-uniform12-fresh-20260912-r4/model-hf-128k"
+trust_remote_code = false
+seq_len = 131072
+attn = "flash_attention_2"
+impl = "hf"
+# Four-way Ulysses keeps the local token extent at 32K, matching the previous
+# memory envelope while preserving one 128K packed sequence end-to-end.
+cp = 4
+cp_style = "ulysses"
+ac_offloading = "None"
+optim_cpu_offload = false
+
+[model.ac]
+mode = "full"
+freq = 1
+
+[tokenizer]
+name = "/scratch/project_465002751/rasmus/artifacts/tokenizers/apertus-8b-2509-qwen35-agentic-apertus-tokens-v2"
+trust_remote_code = false
+
+[data]
+type = "pretokenized"
+path = "/scratch/project_465002751/rasmus/artifacts/datasets/tokenized/apertus-8b-2509-sft-v7-r5-128k"
+seq_len = 131072
+# 32 * 131072 = 4,194,304 input tokens per update.
+batch_size = 32
+micro_batch_size = 1
+num_workers = 1
+# Gigatoken BFD is length-aware; shuffle packed rows at load time so its local
+# bin ordering does not become an unintended training curriculum.
+shuffle = true
+seed = 42
+input_ids_column = "input_ids"
+target_ids_column = "target_ids"
+loss_mask_column = "loss_mask"
+seq_lens_column = "seq_lens"
+
+[optim]
+type = "adamw"
+lr = 2e-5
+
+[scheduler]
+type = "linear"
+warmup_steps = 128
+decay_steps = 2422
+min_lr = 0.0
+
+[ckpt]
+interval = 50
+keep_last = 4
+keep_interval = 500
+
+[monitors.wandb]
+project = "prime-rl"
+entity = "danish-foundation-models"
+offline = false
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 16
+num_infer_nodes = 0
+gpus_per_node = 8
+nodes_per_fsdp_group = 8
+
+[slurm]
+job_name = "apertus-v7r5-lr2e5"
+account = "project_465002751"
+project_dir = "/scratch/project_465002751/rasmus/tmp/apertus-sink4-20260909"
+partition = "standard-g"
+time = "48:00:00"
+template_path = "/scratch/project_465002751/rasmus/artifacts/training/apertus-v7-r5-lr2e5-launch-20260913/sft-paired.sbatch.j2"

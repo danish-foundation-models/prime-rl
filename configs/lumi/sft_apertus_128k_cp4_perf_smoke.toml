@@ -1,0 +1,62 @@
+output_dir = "/scratch/project_465002751/rasmus/artifacts/training"
+clean = false
+# Synthetic 128K CP=4 training smoke; no production checkpoints.
+max_steps = 3
+dist_timeout_seconds = 600
+matmul_precision = "highest"
+
+[run]
+name = "apertus-sft-128k-cp4-1n-perf-20260905"
+
+[model]
+name = "/scratch/project_465002751/rasmus/artifacts/models/apertus-8b-2509-qwen35-agentic-apertus-tokens-init-v1-ctx128k"
+trust_remote_code = false
+seq_len = 131072
+attn = "flash_attention_2"
+impl = "hf"
+# Four-way Ulysses keeps the local token extent at 32K, matching the previous
+# memory envelope while preserving one 128K packed sequence end-to-end.
+cp = 4
+cp_style = "ulysses"
+ac_offloading = "None"
+optim_cpu_offload = false
+
+[model.ac]
+mode = "full"
+freq = 1
+
+[tokenizer]
+name = "/scratch/project_465002751/rasmus/artifacts/tokenizers/apertus-8b-2509-qwen35-agentic-apertus-tokens-v2"
+trust_remote_code = false
+
+[data]
+type = "fake"
+length = "fixed"
+input_ids = "random"
+seq_len = 131072
+batch_size = 2
+micro_batch_size = 1
+num_workers = 1
+seed = 42
+
+[optim]
+type = "adamw"
+lr = 3e-5
+
+[scheduler]
+type = "constant"
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 1
+num_infer_nodes = 0
+gpus_per_node = 8
+nodes_per_fsdp_group = 1
+
+[slurm]
+job_name = "apertus-128k-cp4-smoke"
+account = "project_465002751"
+project_dir = "."
+partition = "small-g"
+time = "01:00:00"
+template_path = "src/prime_rl/templates/lumi/multi_node_sft_lumi.sbatch.j2"

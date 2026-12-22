@@ -1,0 +1,81 @@
+output_dir = "/scratch/project_465002751/rasmus/artifacts/training"
+clean = false
+# Approximately one pass: ceil(30114 packed rows / global batch 64).
+max_steps = 471
+dist_timeout_seconds = 600
+matmul_precision = "highest"
+
+[run]
+name = "apertus-8b-2509-qwen35-agentic-apertus-tokens-sft-v5-16n-128k-cp4-bs64-lr3e5-s471-rope16-r1"
+
+[model]
+name = "/scratch/project_465002751/rasmus/artifacts/models/apertus-8b-2509-qwen35-agentic-apertus-tokens-init-v1-ctx128k-rope16"
+trust_remote_code = false
+seq_len = 131072
+attn = "flash_attention_2"
+impl = "hf"
+# Four-way Ulysses keeps the local token extent at 32K, matching the previous
+# memory envelope while preserving one 128K packed sequence end-to-end.
+cp = 4
+cp_style = "ulysses"
+ac_offloading = "None"
+optim_cpu_offload = false
+
+[model.ac]
+mode = "full"
+freq = 1
+
+[tokenizer]
+name = "/scratch/project_465002751/rasmus/artifacts/tokenizers/apertus-8b-2509-qwen35-agentic-apertus-tokens-v2"
+trust_remote_code = false
+
+[data]
+type = "pretokenized"
+path = "/scratch/project_465002751/rasmus/artifacts/datasets/tokenized/apertus-8b-2509-qwen35-agentic-apertus-tokens-v2-sft-v5-msl131072"
+seq_len = 131072
+# 64 * 131072 preserves the previous 256 * 32768 token batch.
+batch_size = 64
+micro_batch_size = 1
+num_workers = 1
+# Gigatoken BFD is length-aware; shuffle packed rows at load time so its local
+# bin ordering does not become an unintended training curriculum.
+shuffle = true
+seed = 42
+input_ids_column = "input_ids"
+target_ids_column = "target_ids"
+loss_mask_column = "loss_mask"
+seq_lens_column = "seq_lens"
+
+[optim]
+type = "adamw"
+lr = 3e-5
+
+[scheduler]
+type = "linear"
+warmup_steps = 24
+decay_steps = 447
+min_lr = 0.0
+
+[ckpt]
+interval = 100
+keep_last = 4
+keep_interval = 100
+
+[monitors.wandb]
+project = "prime-rl"
+offline = false
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 16
+num_infer_nodes = 0
+gpus_per_node = 8
+nodes_per_fsdp_group = 16
+
+[slurm]
+job_name = "apertus-v5-rope16"
+account = "project_465002751"
+project_dir = "."
+partition = "standard-g"
+time = "48:00:00"
+template_path = "src/prime_rl/templates/lumi/multi_node_sft_lumi.sbatch.j2"
